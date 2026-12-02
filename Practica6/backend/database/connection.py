@@ -95,23 +95,40 @@ class PlaybackStateStore:
         self._ensure_shared_file()
 
     def _init_redis(self):
+        redis_url = os.getenv("REDIS_URL", "").strip()
         redis_host = os.getenv("REDIS_HOST", "localhost")
         redis_port = int(os.getenv("REDIS_PORT", "6379"))
+        redis_password = os.getenv("REDIS_PASSWORD") or None
+        redis_ssl = os.getenv("REDIS_SSL", "0") == "1"
         try:
-            client = redis.Redis(
-                host=redis_host,
-                port=redis_port,
-                db=0,
-                decode_responses=True,
-                socket_connect_timeout=0.4,
-                socket_timeout=0.4,
-            )
+            if redis_url:
+                client = redis.from_url(
+                    redis_url,
+                    decode_responses=True,
+                    socket_connect_timeout=1.0,
+                    socket_timeout=1.0,
+                )
+            else:
+                client = redis.Redis(
+                    host=redis_host,
+                    port=redis_port,
+                    password=redis_password,
+                    ssl=redis_ssl,
+                    db=0,
+                    decode_responses=True,
+                    socket_connect_timeout=0.4,
+                    socket_timeout=0.4,
+                )
             client.ping()
             self._redis = client
             self._use_redis = True
         except Exception:
             self._redis = None
             self._use_redis = False
+
+    def get_redis_client(self) -> Optional[redis.Redis]:
+        """Retorna el cliente Redis activo si la conexión distribuida está disponible."""
+        return self._redis if self._use_redis else None
 
     def _default_state(self) -> Dict[str, Any]:
         return {
@@ -342,6 +359,11 @@ class PlaybackStateStore:
 
 # Instancia singleton compartida
 state_store = PlaybackStateStore()
+
+
+def get_shared_redis() -> Optional[redis.Redis]:
+    """Devuelve el cliente Redis compartido si se encuentra conectado."""
+    return state_store.get_redis_client()
 
 
 def list_available_sessions() -> List[str]:

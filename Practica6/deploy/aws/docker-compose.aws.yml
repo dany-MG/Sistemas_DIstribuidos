@@ -1,0 +1,149 @@
+# ==============================================================================
+# AWS Free Tier (EC2 t2.micro / t3.micro — 1 vCPU, 1 GB RAM + 1 GB Swap)
+# Topología Opción B: 5 Microservicios Independientes + Gateway + Redis
+# Costo estimado: $0.00 USD (dentro de las 750 h/mes Free Tier por 12 meses)
+# ==============================================================================
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: lmu-aws-redis
+    command: ["redis-server", "--maxmemory", "48mb", "--maxmemory-policy", "allkeys-lru", "--save", ""]
+    mem_limit: 64m
+    networks:
+      - lmu-aws-net
+    restart: unless-stopped
+
+  ms-track-map:
+    build:
+      context: ../../backend
+      dockerfile: Dockerfile
+    container_name: lmu-aws-ms-track-map
+    command: ["uvicorn", "microservices.track_map_ms:app", "--host", "0.0.0.0", "--port", "8021"]
+    environment:
+      - NODE_ID=ms-track-map
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - SINGLE_PROCESS_CLUSTER=1
+    volumes:
+      - ../../backend/data:/app/data:ro
+    mem_limit: 128m
+    depends_on:
+      - redis
+    networks:
+      - lmu-aws-net
+    restart: unless-stopped
+
+  ms-car-setup:
+    build:
+      context: ../../backend
+      dockerfile: Dockerfile
+    container_name: lmu-aws-ms-car-setup
+    command: ["uvicorn", "microservices.car_setup_ms:app", "--host", "0.0.0.0", "--port", "8022"]
+    environment:
+      - NODE_ID=ms-car-setup
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - SINGLE_PROCESS_CLUSTER=1
+    volumes:
+      - ../../backend/data:/app/data:ro
+    mem_limit: 128m
+    depends_on:
+      - redis
+    networks:
+      - lmu-aws-net
+    restart: unless-stopped
+
+  ms-session-catalog:
+    build:
+      context: ../../backend
+      dockerfile: Dockerfile
+    container_name: lmu-aws-ms-session-catalog
+    command: ["uvicorn", "microservices.session_catalog_ms:app", "--host", "0.0.0.0", "--port", "8023"]
+    environment:
+      - NODE_ID=ms-session-catalog
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - SINGLE_PROCESS_CLUSTER=1
+    volumes:
+      - ../../backend/data:/app/data:rw
+    mem_limit: 160m
+    depends_on:
+      - redis
+    networks:
+      - lmu-aws-net
+    restart: unless-stopped
+
+  ms-telemetry-pack:
+    build:
+      context: ../../backend
+      dockerfile: Dockerfile
+    container_name: lmu-aws-ms-telemetry-pack
+    command: ["uvicorn", "microservices.telemetry_pack_ms:app", "--host", "0.0.0.0", "--port", "8024"]
+    environment:
+      - NODE_ID=ms-telemetry-pack
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - SINGLE_PROCESS_CLUSTER=1
+    volumes:
+      - ../../backend/data:/app/data:ro
+    mem_limit: 160m
+    depends_on:
+      - redis
+    networks:
+      - lmu-aws-net
+    restart: unless-stopped
+
+  ms-room-sync:
+    build:
+      context: ../../backend
+      dockerfile: Dockerfile
+    container_name: lmu-aws-ms-room-sync
+    command: ["uvicorn", "microservices.room_sync_ms:app", "--host", "0.0.0.0", "--port", "8025"]
+    environment:
+      - NODE_ID=ms-room-sync
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - SINGLE_PROCESS_CLUSTER=1
+    mem_limit: 96m
+    depends_on:
+      - redis
+    networks:
+      - lmu-aws-net
+    restart: unless-stopped
+
+  gateway:
+    build:
+      context: ../../backend
+      dockerfile: Dockerfile
+    container_name: lmu-aws-gateway
+    command: ["uvicorn", "gateway_main:app", "--host", "0.0.0.0", "--port", "8080"]
+    environment:
+      - NODE_ID=api-gateway-aws
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - SINGLE_PROCESS_CLUSTER=1
+      - MS_TRACK_MAP_URL=http://ms-track-map:8021
+      - MS_CAR_SETUP_URL=http://ms-car-setup:8022
+      - MS_SESSION_CATALOG_URL=http://ms-session-catalog:8023
+      - MS_TELEMETRY_PACK_URL=http://ms-telemetry-pack:8024
+      - MS_ROOM_SYNC_URL=http://ms-room-sync:8025
+    ports:
+      - "8080:8080"
+    volumes:
+      - ../../backend/data:/app/data:ro
+    mem_limit: 128m
+    depends_on:
+      - redis
+      - ms-track-map
+      - ms-car-setup
+      - ms-session-catalog
+      - ms-telemetry-pack
+      - ms-room-sync
+    networks:
+      - lmu-aws-net
+    restart: unless-stopped
+
+networks:
+  lmu-aws-net:
+    driver: bridge

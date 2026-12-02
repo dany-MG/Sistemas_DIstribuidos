@@ -7,12 +7,31 @@ from pathlib import Path
 from typing import Dict, List, Optional
 from fastapi import HTTPException
 
+from database.connection import get_shared_redis
+
 MS_STATE_FILE = Path(
     os.getenv(
         "MS_STATE_FILE",
         os.path.join(tempfile.gettempdir(), "lmu_paddock_ms_registry.json"),
     )
 )
+
+MS_REMOTE_URL_ENV: Dict[str, str] = {
+    "ms-track-map": "MS_TRACK_MAP_URL",
+    "ms-car-setup": "MS_CAR_SETUP_URL",
+    "ms-session-catalog": "MS_SESSION_CATALOG_URL",
+    "ms-telemetry-pack": "MS_TELEMETRY_PACK_URL",
+    "ms-room-sync": "MS_ROOM_SYNC_URL",
+}
+
+
+def get_remote_microservice_url(ms_id: str) -> Optional[str]:
+    """Devuelve la URL remota del contenedor independiente para el microservicio, si existe."""
+    env_name = MS_REMOTE_URL_ENV.get(ms_id)
+    if not env_name:
+        return None
+    raw_url = os.getenv(env_name, "").strip()
+    return raw_url.rstrip("/") if raw_url else None
 
 MICROSERVICES_CATALOG: List[dict] = [
     {
@@ -86,8 +105,25 @@ _IN_MEMORY_STATUS: Dict[str, dict] = {
 }
 
 
+_REDIS_MS_KEY = "lmu_ms_registry_json"
+
+
 def _read_shared_ms_state() -> Dict[str, dict]:
+    redis_client = get_shared_redis()
     with _LOCK:
+        if redis_client is not None:
+            try:
+                raw_redis = redis_client.get(_REDIS_MS_KEY)
+                if raw_redis:
+                    raw = json.loads(raw_redis)
+                    if isinstance(raw, dict):
+                        for ms_id, st in raw.items():
+                            if ms_id in _IN_MEMORY_STATUS and isinstance(st, dict):
+                                _IN_MEMORY_STATUS[ms_id].update(st)
+                        return {k: dict(v) for k, v in _IN_MEMORY_STATUS.items()}
+            except Exception:
+                pass
+
         if MS_STATE_FILE.exists():
             try:
                 raw = json.loads(MS_STATE_FILE.read_text(encoding="utf-8"))
@@ -101,9 +137,16 @@ def _read_shared_ms_state() -> Dict[str, dict]:
 
 
 def _write_shared_ms_state(state_map: Dict[str, dict]) -> None:
+    redis_client = get_shared_redis()
+    serialized = json.dumps(state_map)
     with _LOCK:
+        if redis_client is not None:
+            try:
+                redis_client.set(_REDIS_MS_KEY, serialized)
+            except Exception:
+                pass
         try:
-            MS_STATE_FILE.write_text(json.dumps(state_map), encoding="utf-8")
+            MS_STATE_FILE.write_text(serialized, encoding="utf-8")
         except Exception:
             pass
 
@@ -176,10 +219,13 @@ def get_microservice_info(ms_id: str) -> dict:
         raise KeyError(ms_id)
     runtime = state_map.get(ms_id, {})
     enabled = bool(runtime.get("enabled", True))
+    remote_url = get_remote_microservice_url(ms_id)
     return {
         **catalog_item,
         "status": "online" if enabled else "offline",
         "enabled": enabled,
+        "remote_url": remote_url,
+        "deployment_mode": "distributed_container" if remote_url else "in_process",
         "requests_count": int(runtime.get("requests_count", 0)),
         "errors_count": int(runtime.get("errors_count", 0)),
         "last_request_ts": float(runtime.get("last_request_ts", 0.0)),

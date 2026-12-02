@@ -1,5 +1,12 @@
+const RAW_PUBLIC_BACKEND_URL = (import.meta.env.PUBLIC_BACKEND_URL || '').trim();
+const IS_SAME_ORIGIN_MODE = RAW_PUBLIC_BACKEND_URL === 'same-origin' || RAW_PUBLIC_BACKEND_URL === '/';
+
 export const DEFAULT_BACKEND_ORIGIN = (
-    import.meta.env.PUBLIC_BACKEND_URL || 'https://lmu-paddock-dashboard.onrender.com'
+    IS_SAME_ORIGIN_MODE
+        ? typeof window !== 'undefined' && window.location
+            ? window.location.origin
+            : ''
+        : RAW_PUBLIC_BACKEND_URL || 'https://lmu-paddock-dashboard.onrender.com'
 ).replace(/\/+$/, '');
 
 const resolveDefaultBaseUrl = (
@@ -10,7 +17,13 @@ const resolveDefaultBaseUrl = (
     if (envNodeUrl && envNodeUrl.trim() !== '') {
         return envNodeUrl.replace(/\/+$/, '');
     }
-    if (import.meta.env.PUBLIC_BACKEND_URL && import.meta.env.PUBLIC_BACKEND_URL.trim() !== '') {
+    if (IS_SAME_ORIGIN_MODE) {
+        if (typeof window !== 'undefined' && window.location) {
+            return `${window.location.origin}/${gatewayPrefix}/api/v1`;
+        }
+        return `/${gatewayPrefix}/api/v1`;
+    }
+    if (RAW_PUBLIC_BACKEND_URL !== '') {
         return `${DEFAULT_BACKEND_ORIGIN}/${gatewayPrefix}/api/v1`;
     }
     if (typeof window !== 'undefined' && window.location) {
@@ -22,7 +35,7 @@ const resolveDefaultBaseUrl = (
         if (isLocal && window.location.port === '8080') {
             return `${window.location.origin}/${gatewayPrefix}/api/v1`;
         }
-        // En Vercel o cualquier dominio público, apuntamos al backend de Render
+        // En Vercel o cualquier dominio público, apuntamos al backend configurado
         return `${DEFAULT_BACKEND_ORIGIN}/${gatewayPrefix}/api/v1`;
     }
     return `${DEFAULT_BACKEND_ORIGIN}/${gatewayPrefix}/api/v1`;

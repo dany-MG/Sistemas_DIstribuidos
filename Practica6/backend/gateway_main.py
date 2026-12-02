@@ -16,7 +16,12 @@ from microservices import (
     telemetry_pack_ms,
     room_sync_ms,
 )
-from microservices.registry import get_all_microservices_status
+from microservices.proxy import resolve_microservice_router
+from microservices.registry import (
+    MICROSERVICES_CATALOG,
+    get_all_microservices_status,
+    get_remote_microservice_url,
+)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIST = BASE_DIR / "frontend" / "paddock-dashboard" / "dist"
@@ -62,19 +67,27 @@ app.mount("/data2", NodeIdentityMiddleware(data2_app, "data-node-2"))
 app.include_router(telemetry_routes.router, prefix="/api/v1")
 app.include_router(data_node_routes.router, prefix="/data/v1")
 
-# Montaje directo de los 5 Microservicios Atómicos bajo /ms/*
-app.include_router(track_map_ms.router, prefix="/ms/track-map")
-app.include_router(car_setup_ms.router, prefix="/ms/car-setup")
-app.include_router(session_catalog_ms.router, prefix="/ms/session-catalog")
-app.include_router(telemetry_pack_ms.router, prefix="/ms/telemetry-pack")
-app.include_router(room_sync_ms.router, prefix="/ms/room-sync")
+# Montaje directo de los 5 Microservicios Atómicos bajo /ms/* (enrutado al contenedor remoto si MS_*_URL está definido)
+app.include_router(resolve_microservice_router("ms-track-map", track_map_ms.router), prefix="/ms/track-map")
+app.include_router(resolve_microservice_router("ms-car-setup", car_setup_ms.router), prefix="/ms/car-setup")
+app.include_router(
+    resolve_microservice_router("ms-session-catalog", session_catalog_ms.router),
+    prefix="/ms/session-catalog",
+)
+app.include_router(
+    resolve_microservice_router("ms-telemetry-pack", telemetry_pack_ms.router),
+    prefix="/ms/telemetry-pack",
+)
+app.include_router(resolve_microservice_router("ms-room-sync", room_sync_ms.router), prefix="/ms/room-sync")
 
 
 @app.get("/health")
 def root_health():
+    is_distributed = any(get_remote_microservice_url(m["ms_id"]) for m in MICROSERVICES_CATALOG)
     return {
         "status": "ok",
         "mode": "lightweight_cloud_cluster_with_microservices",
+        "deployment_topology": "distributed_microservices" if is_distributed else "single_process_cluster",
         "microservices": get_all_microservices_status(),
     }
 

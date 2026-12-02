@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 from database.connection import (
     get_node_id,
+    get_shared_redis,
     DATA_DIR,
     DEFAULT_DB_NAME,
     DEFAULT_API_NODES,
@@ -111,14 +112,27 @@ class TelemetryService:
         if target_str in _LOCAL_MAP_CACHE and f"{target_str}:20" in _LOCAL_PACK_CACHE:
             return True
         shared_file = self._get_custom_pack_cache_file(db_path.name)
-        if not shared_file.exists():
-            return False
-        try:
-            payload = json.loads(shared_file.read_text(encoding="utf-8"))
-            self._populate_caches_from_pack_payload(target_str, payload)
-            return True
-        except Exception:
-            return False
+        if shared_file.exists():
+            try:
+                payload = json.loads(shared_file.read_text(encoding="utf-8"))
+                self._populate_caches_from_pack_payload(target_str, payload)
+                return True
+            except Exception:
+                pass
+
+        redis_client = get_shared_redis()
+        if redis_client is not None:
+            try:
+                redis_key = f"lmu_custom_pack:{os.path.basename(db_path.name)}"
+                raw_redis = redis_client.get(redis_key)
+                if raw_redis:
+                    payload = json.loads(raw_redis)
+                    self._populate_caches_from_pack_payload(target_str, payload)
+                    return True
+            except Exception:
+                pass
+
+        return False
 
     def _populate_caches_from_pack_payload(self, target_path_str: str, pack_payload: dict) -> None:
         session_dict = pack_payload.get("session") or {}
@@ -337,6 +351,17 @@ class TelemetryService:
             shared_file.write_text(json.dumps(pack_payload), encoding="utf-8")
         except Exception:
             pass
+
+        redis_client = get_shared_redis()
+        if redis_client is not None:
+            try:
+                redis_client.set(
+                    f"lmu_custom_pack:{clean_name}",
+                    json.dumps(pack_payload),
+                    ex=21600,
+                )
+            except Exception:
+                pass
 
         self.state.register_custom_session_name(clean_name, activate=True)
 

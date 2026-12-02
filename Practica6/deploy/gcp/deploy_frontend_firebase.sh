@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# Compila el Frontend PWA Astro y lo despliega en Firebase Hosting (Plan Spark $0)
+# con rewrites same-origin hacia Cloud Run (lmu-paddock-gateway).
+#
+# Uso:
+#   PROJECT_ID="mi-proyecto-gcp" ./deploy/gcp/deploy_frontend_firebase.sh
+# ==============================================================================
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+FRONTEND_DIR="$ROOT_DIR/frontend/paddock-dashboard"
+
+PROJECT_ID="${PROJECT_ID:-$(gcloud config get-value project 2>/dev/null || true)}"
+export PUBLIC_BACKEND_URL="${PUBLIC_BACKEND_URL:-same-origin}"
+
+if [ -z "$PROJECT_ID" ]; then
+    echo "ERROR: Define PROJECT_ID para desplegar Firebase Hosting."
+    exit 1
+fi
+
+echo "=== [1/2] Compilando PWA Astro con PUBLIC_BACKEND_URL=$PUBLIC_BACKEND_URL ==="
+pnpm --dir "$FRONTEND_DIR" install --frozen-lockfile
+pnpm --dir "$FRONTEND_DIR" run build
+
+echo "=== [2/2] Desplegando en Firebase Hosting (proyecto: $PROJECT_ID) ==="
+cd "$SCRIPT_DIR"
+firebase deploy --only hosting --project "$PROJECT_ID"

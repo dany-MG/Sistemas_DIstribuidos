@@ -20,6 +20,7 @@ from microservices.registry import (
     require_service_active,
     toggle_service,
 )
+from microservices.proxy import resolve_microservice_router
 from microservices import (
     track_map_ms,
     car_setup_ms,
@@ -38,11 +39,17 @@ from models.schemas import (
 router = APIRouter(tags=["Telemetry Dashboard"])
 
 # Sub-routers de los 5 Microservicios Atómicos accesibles también bajo /api/v1/ms/*
-router.include_router(track_map_ms.router, prefix="/ms/track-map")
-router.include_router(car_setup_ms.router, prefix="/ms/car-setup")
-router.include_router(session_catalog_ms.router, prefix="/ms/session-catalog")
-router.include_router(telemetry_pack_ms.router, prefix="/ms/telemetry-pack")
-router.include_router(room_sync_ms.router, prefix="/ms/room-sync")
+router.include_router(resolve_microservice_router("ms-track-map", track_map_ms.router), prefix="/ms/track-map")
+router.include_router(resolve_microservice_router("ms-car-setup", car_setup_ms.router), prefix="/ms/car-setup")
+router.include_router(
+    resolve_microservice_router("ms-session-catalog", session_catalog_ms.router),
+    prefix="/ms/session-catalog",
+)
+router.include_router(
+    resolve_microservice_router("ms-telemetry-pack", telemetry_pack_ms.router),
+    prefix="/ms/telemetry-pack",
+)
+router.include_router(resolve_microservice_router("ms-room-sync", room_sync_ms.router), prefix="/ms/room-sync")
 
 
 @router.get("/microservices/status")
