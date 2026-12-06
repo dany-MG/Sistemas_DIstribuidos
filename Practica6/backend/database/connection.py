@@ -6,7 +6,6 @@ import threading
 import urllib.request
 import urllib.parse
 import redis
-from contextvars import ContextVar
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
 
@@ -18,37 +17,6 @@ SHARED_STATE_FILE = Path(os.getenv("CLUSTER_STATE_FILE", "/tmp/lmu_paddock_clust
 # Identificador del nodo actual (API Node o Data Node)
 NODE_ID = os.getenv("NODE_ID", "api-node-1")
 NODE_ROLE = os.getenv("NODE_ROLE", "api")  # "api" | "data"
-
-# Tiempos de espera configurables (en la nube con poca CPU conviene aumentarlos)
-DATA_NODE_TIMEOUT = float(os.getenv("DATA_NODE_TIMEOUT", "0.35"))
-NODE_HEALTH_TIMEOUT = float(os.getenv("NODE_HEALTH_TIMEOUT", "0.25"))
-
-# Identidad del nodo por petición. Permite que varios servidores (puertos distintos)
-# convivan en un mismo proceso (modo nube) conservando cada uno su propio NODE_ID.
-_current_node_id: ContextVar[str] = ContextVar("lmu_current_node_id", default=NODE_ID)
-
-
-def get_node_id() -> str:
-    """Devuelve el identificador del nodo que está atendiendo la petición actual."""
-    return _current_node_id.get()
-
-
-class NodeIdentityMiddleware:
-    """
-    Middleware ASGI puro que asigna la identidad del nodo (ej. 'api-node-2')
-    durante todo el ciclo de vida de cada petición, incluyendo streams SSE.
-    """
-
-    def __init__(self, app, node_id: str):
-        self.app = app
-        self.node_id = node_id
-
-    async def __call__(self, scope, receive, send):
-        token = _current_node_id.set(self.node_id)
-        try:
-            await self.app(scope, receive, send)
-        finally:
-            _current_node_id.reset(token)
 
 # Catálogo de Nodos de API y Nodos de Datos (.duckdb) configurable por variables de entorno (Local / Docker / Cloud)
 DEFAULT_API_NODES = [
@@ -95,30 +63,17 @@ class PlaybackStateStore:
         self._ensure_shared_file()
 
     def _init_redis(self):
-        redis_url = os.getenv("REDIS_URL", "").strip()
         redis_host = os.getenv("REDIS_HOST", "localhost")
         redis_port = int(os.getenv("REDIS_PORT", "6379"))
-        redis_password = os.getenv("REDIS_PASSWORD") or None
-        redis_ssl = os.getenv("REDIS_SSL", "0") == "1"
         try:
-            if redis_url:
-                client = redis.from_url(
-                    redis_url,
-                    decode_responses=True,
-                    socket_connect_timeout=1.0,
-                    socket_timeout=1.0,
-                )
-            else:
-                client = redis.Redis(
-                    host=redis_host,
-                    port=redis_port,
-                    password=redis_password,
-                    ssl=redis_ssl,
-                    db=0,
-                    decode_responses=True,
-                    socket_connect_timeout=0.4,
-                    socket_timeout=0.4,
-                )
+            client = redis.Redis(
+                host=redis_host,
+                port=redis_port,
+                db=0,
+                decode_responses=True,
+                socket_connect_timeout=0.4,
+                socket_timeout=0.4,
+            )
             client.ping()
             self._redis = client
             self._use_redis = True
@@ -126,17 +81,11 @@ class PlaybackStateStore:
             self._redis = None
             self._use_redis = False
 
-    def get_redis_client(self) -> Optional[redis.Redis]:
-        """Retorna el cliente Redis activo si la conexión distribuida está disponible."""
-        return self._redis if self._use_redis else None
-
     def _default_state(self) -> Dict[str, Any]:
         return {
             "active_session": DEFAULT_DB_NAME,
-            "custom_sessions": [],
-            "sync_cursor": 15.0,
+            "sync_cursor": 0.0,
             "sync_last_wall_ts": 0.0,
-            "sync_reset_ts": 0.0,
             "client_cursors": {},
             "clients": {},
         }
@@ -226,23 +175,23 @@ class PlaybackStateStore:
 
         def _mutate(state: Dict[str, Any]) -> float:
             if normalized_mode == "sync":
-                cursor = float(state.get("sync_cursor", 15.0))
+                cursor = float(state.get("sync_cursor", 0.0))
                 last_ts = float(state.get("sync_last_wall_ts", 0.0))
                 if advance:
-                    if last_ts <= 0.0 or (now - last_ts) > 5.0:
+                    if last_ts <= 0.0 or (now - last_ts) > 2.5:
                         delta = step_seconds
                     else:
                         delta = max(0.0, now - last_ts)
-                    # Solo avanzamos si ha pasado al menos 40ms para evitar que múltiples clientes sumen doble
-                    if delta >= 0.04 or last_ts <= 0.0:
+                    # Solo avanzamos si ha pasado al menos 50ms para evitar que múltiples clientes sumen doble
+                    if delta >= 0.05 or last_ts <= 0.0:
                         cursor = round(cursor + delta, 3)
                         state["sync_cursor"] = cursor
                         state["sync_last_wall_ts"] = now
                 return cursor
             else:
                 client_cursors = state.setdefault("client_cursors", {})
-                c_entry = client_cursors.get(client_id, {"cursor": 15.0, "last_ts": 0.0})
-                cursor = float(c_entry.get("cursor", 15.0))
+                c_entry = client_cursors.get(client_id, {"cursor": 0.0, "last_ts": 0.0})
+                cursor = float(c_entry.get("cursor", 0.0))
                 if advance:
                     cursor = round(cursor + step_seconds, 3)
                     c_entry["cursor"] = cursor
@@ -259,13 +208,12 @@ class PlaybackStateStore:
 
         def _mutate(state: Dict[str, Any]) -> float:
             if normalized_mode == "sync":
-                state["sync_cursor"] = 15.0
+                state["sync_cursor"] = 0.0
                 state["sync_last_wall_ts"] = now
-                state["sync_reset_ts"] = now
             else:
                 client_cursors = state.setdefault("client_cursors", {})
-                client_cursors[client_id] = {"cursor": 15.0, "last_ts": now}
-            return 15.0
+                client_cursors[client_id] = {"cursor": 0.0, "last_ts": now}
+            return 0.0
 
         return self._update_shared_state(_mutate)
 
@@ -316,35 +264,13 @@ class PlaybackStateStore:
         state = self._read_shared_state()
         return str(state.get("active_session", DEFAULT_DB_NAME))
 
-    def get_custom_sessions(self) -> List[str]:
-        state = self._read_shared_state()
-        raw = state.get("custom_sessions", [])
-        return [str(x) for x in raw] if isinstance(raw, list) else []
-
-    def register_custom_session_name(self, filename: str, activate: bool = True) -> None:
-        now = time.time()
-
-        def _mutate(state: Dict[str, Any]):
-            custom = state.setdefault("custom_sessions", [])
-            if filename not in custom:
-                custom.append(filename)
-            if activate:
-                state["active_session"] = filename
-                state["sync_cursor"] = 15.0
-                state["sync_last_wall_ts"] = now
-                state["sync_reset_ts"] = now
-                state["client_cursors"] = {}
-
-        self._update_shared_state(_mutate)
-
     def set_active_session_name(self, filename: str) -> None:
         now = time.time()
 
         def _mutate(state: Dict[str, Any]):
             state["active_session"] = filename
-            state["sync_cursor"] = 15.0
+            state["sync_cursor"] = 0.0
             state["sync_last_wall_ts"] = now
-            state["sync_reset_ts"] = now
             state["client_cursors"] = {}
 
         self._update_shared_state(_mutate)
@@ -361,16 +287,11 @@ class PlaybackStateStore:
 state_store = PlaybackStateStore()
 
 
-def get_shared_redis() -> Optional[redis.Redis]:
-    """Devuelve el cliente Redis compartido si se encuentra conectado."""
-    return state_store.get_redis_client()
-
-
 def list_available_sessions() -> List[str]:
-    """Devuelve la lista de archivos .duckdb disponibles en backend/data/ y sesiones registradas por clientes."""
-    disk_files = [f.name for f in DATA_DIR.glob("*.duckdb")] if DATA_DIR.exists() else []
-    custom_files = state_store.get_custom_sessions()
-    return sorted(set(disk_files + custom_files))
+    """Devuelve la lista de archivos .duckdb disponibles en backend/data/."""
+    if not DATA_DIR.exists():
+        return []
+    return sorted([f.name for f in DATA_DIR.glob("*.duckdb")])
 
 
 def get_active_db_path() -> Path:
@@ -380,22 +301,17 @@ def get_active_db_path() -> Path:
     if candidate.exists():
         return candidate
 
-    # Si es una sesión cargada en memoria por el cliente (DuckDB-Wasm), mantenemos su nombre lógico
-    if active_name in state_store.get_custom_sessions():
-        return DATA_DIR / active_name
-
-    disk_files = sorted([f.name for f in DATA_DIR.glob("*.duckdb")]) if DATA_DIR.exists() else []
-    if disk_files:
-        return DATA_DIR / disk_files[0]
+    sessions = list_available_sessions()
+    if sessions:
+        return DATA_DIR / sessions[0]
     return DATA_DIR / DEFAULT_DB_NAME
 
 
 def set_active_session(filename: str) -> Path:
     """Cambia el archivo DuckDB activo y reinicia los cursores de reproducción."""
     candidate = DATA_DIR / filename
-    available = set(list_available_sessions())
-    if not candidate.exists() and filename not in available:
-        raise FileNotFoundError(f"El archivo de sesión '{filename}' no existe en data/ ni en sesiones registradas.")
+    if not candidate.exists() or candidate.suffix != ".duckdb":
+        raise FileNotFoundError(f"El archivo de sesión '{filename}' no existe en data/.")
     state_store.set_active_session_name(filename)
     return candidate
 
@@ -411,15 +327,10 @@ def fetch_from_data_nodes(
     Devuelve (payload_dict, data_node_id) o (None, 'local-duckdb-fallback') si ningún Data Node remoto responde.
     """
     ordered_nodes = state_store.next_data_node_order()
-    if preferred_data_node and preferred_data_node != "auto":
+    if preferred_data_node:
         preferred = [n for n in ordered_nodes if n["node_id"] == preferred_data_node]
         others = [n for n in ordered_nodes if n["node_id"] != preferred_data_node]
         ordered_nodes = preferred + others
-
-    # En modo Cloud de proceso único (Render), evitamos sockets TCP extra y rotamos el identificador de Data Node
-    if os.getenv("SINGLE_PROCESS_CLUSTER", "0") == "1":
-        chosen_id = ordered_nodes[0]["node_id"] if ordered_nodes else "data-node-1"
-        return None, chosen_id
 
     query_str = f"?{urllib.parse.urlencode(params)}" if params else ""
 
@@ -427,7 +338,7 @@ def fetch_from_data_nodes(
         url = f"{node['url']}{endpoint_path}{query_str}"
         try:
             req = urllib.request.Request(url, headers={"Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=DATA_NODE_TIMEOUT) as resp:
+            with urllib.request.urlopen(req, timeout=0.35) as resp:
                 if resp.status == 200:
                     data = json.loads(resp.read().decode("utf-8"))
                     return data, node["node_id"]
@@ -441,7 +352,7 @@ def check_node_health(url: str) -> bool:
     """Verifica rápidamente si un servidor (API Node o Data Node) está en línea."""
     try:
         req = urllib.request.Request(url, headers={"Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=NODE_HEALTH_TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=0.25) as resp:
             return resp.status == 200
     except Exception:
         return False

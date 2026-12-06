@@ -1,14 +1,17 @@
+import os
 import json
 import time
 from typing import Dict, List, Optional
 from database.connection import (
     get_node_id,
+    DATA_DIR,
     DEFAULT_API_NODES,
     DEFAULT_DATA_NODES,
     state_store,
     fetch_from_data_nodes,
     check_node_health,
     get_active_db_path,
+    list_available_sessions,
 )
 from repositories.telemetry_repository import TelemetryRepository
 from models.schemas import (
@@ -30,6 +33,10 @@ COMPOUND_MAP = {
 }
 
 _LOCAL_FREQ_CACHE: Dict[str, Dict[str, int]] = {}
+_LOCAL_PACK_CACHE: Dict[str, dict] = {}
+_LOCAL_META_CACHE: Dict[str, SessionMetadata] = {}
+_LOCAL_SETUP_CACHE: Dict[str, Dict[str, SetupEntry]] = {}
+_LOCAL_MAP_CACHE: Dict[str, List[GPSPoint]] = {}
 
 # Reglas de detección de fabricante por nombre directo o por escudería oficial WEC/ELMS en LMU
 BRAND_RULES = [
@@ -142,6 +149,178 @@ class TelemetryService:
             coords = self._get_fallback_repo().get_track_map_coordinates(step=5)
         return [GPSPoint(lat=float(lat), lon=float(lon)) for lat, lon in coords]
 
+    def get_full_session_pack(
+        self,
+        step_hz: int = 20,
+        preferred_data_node: Optional[str] = None,
+    ) -> dict:
+        """
+        Obtiene (o recupera de caché en RAM) el paquete completo de la sesión para que el
+        navegador del cliente y su Service Worker calculen toda la telemetría localmente.
+        """
+        active_db_path = str(get_active_db_path())
+        cache_key = f"{active_db_path}:{step_hz}"
+
+        if cache_key not in _LOCAL_PACK_CACHE:
+            remote_payload, node_id = fetch_from_data_nodes(
+                "/data/v1/session-pack",
+                params={"step_hz": step_hz},
+                preferred_data_node=preferred_data_node,
+            )
+            if remote_payload and "pack" in remote_payload:
+                self.last_data_node_id = node_id
+                _LOCAL_PACK_CACHE[cache_key] = remote_payload["pack"]
+            else:
+                repo = self._get_fallback_repo()
+                _LOCAL_PACK_CACHE[cache_key] = repo.get_vectorized_session_pack(step_hz=step_hz)
+                self.last_data_node_id = node_id if node_id != "local-duckdb-fallback" else "data-node-1"
+
+        if active_db_path not in _LOCAL_META_CACHE:
+            _LOCAL_META_CACHE[active_db_path] = self.get_session_info()
+        if active_db_path not in _LOCAL_SETUP_CACHE:
+            _LOCAL_SETUP_CACHE[active_db_path] = self.get_car_setup()
+        if active_db_path not in _LOCAL_MAP_CACHE:
+            _LOCAL_MAP_CACHE[active_db_path] = self.get_track_map()
+
+        pack = _LOCAL_PACK_CACHE[cache_key]
+        resolved_data_node = (
+            preferred_data_node
+            if (preferred_data_node and preferred_data_node != "auto")
+            else self.last_data_node_id
+        )
+        return {
+            "api_node_id": get_node_id(),
+            "data_node_id": resolved_data_node,
+            "active_session_file": get_active_db_path().name,
+            "available_sessions": list_available_sessions(),
+            "session": _LOCAL_META_CACHE[active_db_path].model_dump(),
+            "setup": {k: v.model_dump() for k, v in _LOCAL_SETUP_CACHE[active_db_path].items()},
+            "track_map": [p.model_dump() for p in _LOCAL_MAP_CACHE[active_db_path]],
+            "telemetry_pack": pack,
+        }
+
+    def register_uploaded_session_pack(self, filename: str, pack_payload: dict) -> dict:
+        """
+        Registra en la memoria del servidor un paquete de sesión extraído en el cliente
+        por DuckDB-Wasm (o subido directamente) y lo activa para toda la sala.
+        """
+        clean_name = os.path.basename(filename.strip()) or "custom_session.duckdb"
+        if not clean_name.endswith(".duckdb"):
+            clean_name = f"{clean_name}.duckdb"
+
+        target_path_str = str(DATA_DIR / clean_name)
+
+        session_dict = pack_payload.get("session") or {}
+        if not session_dict.get("car_brand"):
+            session_dict["car_brand"] = self._infer_car_brand(session_dict.get("car_name", "Unknown"))
+        _LOCAL_META_CACHE[target_path_str] = SessionMetadata(**session_dict)
+
+        raw_setup = pack_payload.get("setup") or {}
+        parsed_setup: Dict[str, SetupEntry] = {}
+        for k, v in raw_setup.items():
+            if isinstance(v, dict):
+                parsed_setup[k] = SetupEntry(
+                    key=v.get("key", k),
+                    caption=v.get("caption"),
+                    value=v.get("value"),
+                    string_value=v.get("string_value"),
+                    last_saved=v.get("last_saved"),
+                    min_value=v.get("min_value"),
+                    max_value=v.get("max_value"),
+                    available=bool(v.get("available", True)),
+                    is_free_setting=bool(v.get("is_free_setting", True)),
+                )
+        _LOCAL_SETUP_CACHE[target_path_str] = parsed_setup
+
+        raw_map = pack_payload.get("track_map") or []
+        _LOCAL_MAP_CACHE[target_path_str] = [
+            GPSPoint(lat=float(p["lat"]), lon=float(p["lon"]))
+            for p in raw_map
+            if isinstance(p, dict) and "lat" in p and "lon" in p
+        ]
+
+        telemetry_pack = pack_payload.get("telemetry_pack") or {}
+        pack_hz = int(telemetry_pack.get("step_hz", 20))
+        _LOCAL_PACK_CACHE[f"{target_path_str}:{pack_hz}"] = telemetry_pack
+        _LOCAL_PACK_CACHE[f"{target_path_str}:20"] = telemetry_pack
+        _LOCAL_PACK_CACHE[f"{target_path_str}:5"] = telemetry_pack
+
+        self.state.register_custom_session_name(clean_name, activate=True)
+
+        return {
+            "status": "ok",
+            "active_session_file": clean_name,
+            "available_sessions": list_available_sessions(),
+        }
+
+    def sync_lightweight_state(
+        self,
+        client_id: str = "default-client",
+        mode: str = "sync",
+        client_cursor_s: float = 15.0,
+        duration_sec: float = 649.5,
+        preferred_data_node: Optional[str] = None,
+    ) -> dict:
+        """
+        Coordinador ultraligero en memoria (0% uso de DuckDB):
+        Actualiza y devuelve el reloj sincronizado de la sala y el listado de clientes conectados.
+        """
+        normalized_mode = "independent" if mode == "independent" else "sync"
+
+        # Siempre mantenemos vivo el reloj maestro compartido de la sala usando wall-clock delta real (1.0x)
+        room_sync_cursor = self.state.resolve_cursor(
+            client_id=client_id,
+            mode="sync",
+            advance=True,
+            step_seconds=0.05,
+        )
+        if duration_sec > 0 and room_sync_cursor >= duration_sec:
+            self.state.reset_cursor(client_id=client_id, mode="sync")
+            room_sync_cursor = 15.0
+
+        if normalized_mode == "sync":
+            active_cursor_s = room_sync_cursor
+        else:
+            active_cursor_s = max(0.0, float(client_cursor_s))
+            if duration_sec > 0 and active_cursor_s >= duration_sec:
+                active_cursor_s = 15.0
+
+        data_node_label = preferred_data_node if (preferred_data_node and preferred_data_node != "auto") else "data-node-1"
+        active_clients_count = self.state.register_client_activity(
+            client_id=client_id,
+            mode=normalized_mode,
+            cursor_s=active_cursor_s,
+            api_node=get_node_id(),
+            data_node=data_node_label,
+        )
+
+        snapshot = self.state.get_cluster_snapshot()
+        clients_map = snapshot.get("clients", {})
+        connected_clients = [
+            {
+                "client_id": cid,
+                "mode": str(info.get("mode", "sync")),
+                "cursor_s": float(info.get("cursor_s", 15.0)),
+                "api_node": str(info.get("api_node", get_node_id())),
+                "data_node": str(info.get("data_node", data_node_label)),
+            }
+            for cid, info in sorted(clients_map.items())
+        ]
+
+        return {
+            "status": "ok",
+            "api_node_id": get_node_id(),
+            "data_node_id": data_node_label,
+            "active_session_file": get_active_db_path().name,
+            "available_sessions": list_available_sessions(),
+            "mode": normalized_mode,
+            "cursor_s": round(active_cursor_s, 3),
+            "sync_cursor_s": round(room_sync_cursor, 3),
+            "sync_reset_ts": float(snapshot.get("sync_reset_ts", 0.0)),
+            "active_clients_count": active_clients_count,
+            "connected_clients": connected_clients,
+        }
+
     def reset_playback(self, client_id: str = "default-client", mode: str = "sync") -> float:
         """Reinicia el cursor de reproducción (sincronizado o independiente del cliente) a 0.0s."""
         return self.state.reset_cursor(client_id=client_id, mode=mode)
@@ -158,6 +337,8 @@ class TelemetryService:
             if (now - float(info.get("last_seen", 0))) < 5.0
         }
 
+        single_proc_cloud = os.getenv("SINGLE_PROCESS_CLUSTER", "0") == "1"
+
         api_nodes_info = [
             ClusterNodeInfo(
                 node_id=n["node_id"],
@@ -165,7 +346,8 @@ class TelemetryService:
                 url=n["url"],
                 status="online"
                 if (
-                    n["node_id"] == get_node_id()
+                    single_proc_cloud
+                    or n["node_id"] == get_node_id()
                     or n["node_id"] in active_api_nodes
                     or check_node_health(f"{n['url']}/api/v1/health")
                 )
@@ -179,7 +361,9 @@ class TelemetryService:
                 node_id=n["node_id"],
                 role="data",
                 url=n["url"],
-                status="online" if check_node_health(f"{n['url']}/data/v1/health") else "offline",
+                status="online"
+                if (single_proc_cloud or check_node_health(f"{n['url']}/data/v1/health"))
+                else "offline",
             )
             for n in DEFAULT_DATA_NODES
         ]
@@ -237,7 +421,8 @@ class TelemetryService:
                 current_time_sec=current_time_sec,
                 frequencies=_LOCAL_FREQ_CACHE[repo.db_path],
             )
-            data_node_id = "local-duckdb-fallback"
+            if data_node_id == "local-duckdb-fallback" and os.getenv("SINGLE_PROCESS_CLUSTER", "0") == "1":
+                data_node_id = "data-node-1"
 
         self.last_data_node_id = data_node_id
 

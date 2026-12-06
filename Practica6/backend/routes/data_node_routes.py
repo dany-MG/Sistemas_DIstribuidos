@@ -1,7 +1,7 @@
 from typing import Dict
 from fastapi import APIRouter, Depends, HTTPException, Query
 from database.connection import (
-    get_node_id,
+    NODE_ID,
     get_active_db_path,
     list_available_sessions,
 )
@@ -9,9 +9,8 @@ from repositories.telemetry_repository import TelemetryRepository
 
 router = APIRouter(tags=["DuckDB Telemetry Data Node"])
 
-# Caché en memoria de frecuencias y paquetes vectorizados por archivo .duckdb en el Data Node
+# Caché en memoria de frecuencias por archivo .duckdb en el Data Node
 _FREQUENCIES_CACHE: Dict[str, Dict[str, int]] = {}
-_SESSION_PACK_CACHE: Dict[str, dict] = {}
 
 
 def get_duckdb_repository():
@@ -39,7 +38,7 @@ def data_node_health():
     db_path = get_active_db_path()
     return {
         "status": "ok",
-        "node_id": get_node_id(),
+        "node_id": NODE_ID,
         "role": "data",
         "active_session": db_path.name,
         "available_sessions": list_available_sessions(),
@@ -50,23 +49,23 @@ def data_node_health():
 def get_raw_metadata(repo: TelemetryRepository = Depends(get_duckdb_repository)):
     try:
         return {
-            "node_id": get_node_id(),
+            "node_id": NODE_ID,
             "metadata": repo.get_session_metadata(),
             "frequencies": _get_cached_frequencies(repo),
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error en Data Node ({get_node_id()}) leyendo metadata: {e}")
+        raise HTTPException(status_code=500, detail=f"Error en Data Node ({NODE_ID}) leyendo metadata: {e}")
 
 
 @router.get("/setup")
 def get_raw_setup(repo: TelemetryRepository = Depends(get_duckdb_repository)):
     try:
         return {
-            "node_id": get_node_id(),
+            "node_id": NODE_ID,
             "setup_json": repo.get_car_setup(),
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error en Data Node ({get_node_id()}) leyendo setup: {e}")
+        raise HTTPException(status_code=500, detail=f"Error en Data Node ({NODE_ID}) leyendo setup: {e}")
 
 
 @router.get("/track-map")
@@ -77,32 +76,11 @@ def get_raw_track_map(
     try:
         coords = repo.get_track_map_coordinates(step=step)
         return {
-            "node_id": get_node_id(),
+            "node_id": NODE_ID,
             "coordinates": [[float(lat), float(lon)] for lat, lon in coords],
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error en Data Node ({get_node_id()}) leyendo track-map: {e}")
-
-
-@router.get("/session-pack")
-def get_raw_session_pack(
-    step_hz: int = Query(default=20, ge=1, le=50),
-    repo: TelemetryRepository = Depends(get_duckdb_repository),
-):
-    """
-    Devuelve el paquete vectorizado completo de la sesión .duckdb (cacheado en RAM)
-    para que el cliente y su Service Worker procesen todos los ticks localmente.
-    """
-    cache_key = f"{repo.db_path}:{step_hz}"
-    try:
-        if cache_key not in _SESSION_PACK_CACHE:
-            _SESSION_PACK_CACHE[cache_key] = repo.get_vectorized_session_pack(step_hz=step_hz)
-        return {
-            "data_node_id": get_node_id(),
-            "pack": _SESSION_PACK_CACHE[cache_key],
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error en Data Node ({get_node_id()}) generando session-pack: {e}")
+        raise HTTPException(status_code=500, detail=f"Error en Data Node ({NODE_ID}) leyendo track-map: {e}")
 
 
 @router.get("/snapshot-bundle")
@@ -117,7 +95,7 @@ def get_raw_snapshot_bundle(
     try:
         frequencies = _get_cached_frequencies(repo)
         bundle = repo.get_snapshot_raw_bundle(current_time_sec=time_sec, frequencies=frequencies)
-        bundle["data_node_id"] = get_node_id()
+        bundle["data_node_id"] = NODE_ID
         return bundle
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error en Data Node ({get_node_id()}) extrayendo bundle: {e}")
+        raise HTTPException(status_code=500, detail=f"Error en Data Node ({NODE_ID}) extrayendo bundle: {e}")

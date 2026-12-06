@@ -1,33 +1,17 @@
-import os
 import asyncio
 import traceback
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from typing import List, Optional
 
 from database.connection import (
-    get_node_id,
-    DATA_DIR,
+    NODE_ID,
     get_active_db_path,
     list_available_sessions,
     set_active_session,
     state_store,
 )
-from repositories.telemetry_repository import TelemetryRepository
 from services.telemetry_service import TelemetryService
-from microservices.registry import (
-    get_all_microservices_status,
-    require_service_active,
-    toggle_service,
-)
-from microservices.proxy import resolve_microservice_router
-from microservices import (
-    track_map_ms,
-    car_setup_ms,
-    session_catalog_ms,
-    telemetry_pack_ms,
-    room_sync_ms,
-)
 from models.schemas import (
     SessionMetadata,
     TelemetrySnapshot,
@@ -37,46 +21,6 @@ from models.schemas import (
 )
 
 router = APIRouter(tags=["Telemetry Dashboard"])
-
-# Sub-routers de los 5 Microservicios Atómicos accesibles también bajo /api/v1/ms/*
-router.include_router(resolve_microservice_router("ms-track-map", track_map_ms.router), prefix="/ms/track-map")
-router.include_router(resolve_microservice_router("ms-car-setup", car_setup_ms.router), prefix="/ms/car-setup")
-router.include_router(
-    resolve_microservice_router("ms-session-catalog", session_catalog_ms.router),
-    prefix="/ms/session-catalog",
-)
-router.include_router(
-    resolve_microservice_router("ms-telemetry-pack", telemetry_pack_ms.router),
-    prefix="/ms/telemetry-pack",
-)
-router.include_router(resolve_microservice_router("ms-room-sync", room_sync_ms.router), prefix="/ms/room-sync")
-
-
-@router.get("/microservices/status")
-def get_microservices_status():
-    """Devuelve el estado de salud, aislamiento y métricas de los 5 microservicios atómicos."""
-    return get_all_microservices_status()
-
-
-@router.post("/microservices/{ms_id}/toggle")
-def toggle_microservice_state(
-    ms_id: str,
-    enabled: Optional[bool] = Query(default=None),
-):
-    """
-    Activa o desactiva (simula caída HTTP 503) un microservicio específico para
-    demostrar la resiliencia y el aislamiento de fallos (Bulkhead) en la PWA.
-    """
-    try:
-        updated = toggle_service(ms_id, enabled=enabled)
-        return {
-            "status": "ok",
-            "microservice": updated,
-            "cluster_microservices": get_all_microservices_status(),
-        }
-    except KeyError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-
 
 
 def get_telemetry_service():
@@ -98,52 +42,11 @@ def api_health_check():
     db_path = get_active_db_path()
     return {
         "status": "ok",
-        "node_id": get_node_id(),
+        "node_id": NODE_ID,
         "role": "api",
         "state_backend": state_store.backend_type,
         "active_session": db_path.name,
     }
-
-
-@router.get("/session-pack")
-def get_session_pack(
-    step_hz: int = Query(default=20, ge=1, le=50),
-    data_node: Optional[str] = Query(default=None),
-    service: TelemetryService = Depends(get_telemetry_service),
-):
-    """
-    Entrega en una sola petición comprimida todas las series de tiempo y eventos
-    para que el Cliente y su Service Worker procesen la telemetría localmente.
-    """
-    require_service_active("ms-telemetry-pack")
-    try:
-        pref_node = data_node if data_node and data_node != "auto" else None
-        return service.get_full_session_pack(step_hz=step_hz, preferred_data_node=pref_node)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error generando session-pack: {str(e)}")
-
-
-@router.api_route("/sync-state", methods=["GET", "POST"])
-def sync_lightweight_state(
-    client_id: str = Query(default="default-client"),
-    mode: str = Query(default="sync"),
-    cursor_s: float = Query(default=0.0),
-    duration_s: float = Query(default=649.5),
-    data_node: Optional[str] = Query(default=None),
-    service: TelemetryService = Depends(get_telemetry_service),
-):
-    """
-    Endpoint ultraligero (0% consultas a DuckDB): sincroniza el reloj maestro de la sala
-    y actualiza la presencia del cliente en la tabla MC-MS.
-    """
-    require_service_active("ms-room-sync")
-    return service.sync_lightweight_state(
-        client_id=client_id,
-        mode=mode,
-        client_cursor_s=cursor_s,
-        duration_sec=duration_s,
-        preferred_data_node=data_node,
-    )
 
 
 @router.get("/cluster/status", response_model=ClusterStatusResponse)
@@ -154,7 +57,7 @@ def get_cluster_status(service: TelemetryService = Depends(get_telemetry_service
 
 @router.get("/sessions")
 def get_available_sessions():
-    """Devuelve la lista de archivos .duckdb disponibles en el directorio data/ y registrados en sala."""
+    """Devuelve la lista de archivos .duckdb disponibles en el directorio data/."""
     active_db = get_active_db_path()
     return {
         "active": active_db.name,
@@ -162,81 +65,12 @@ def get_available_sessions():
     }
 
 
-@router.post("/sessions/register-pack")
-async def register_client_session_pack(
-    request: Request,
-    service: TelemetryService = Depends(get_telemetry_service),
-):
-    """
-    Recibe el paquete vectorizado ya extraído en el navegador por DuckDB-Wasm (~350 KB)
-    y lo registra como sesión activa en el servidor para todos los clientes de la sala.
-    """
-    try:
-        body = await request.json()
-        filename = body.get("filename") or "custom_session.duckdb"
-        pack_payload = body.get("pack_payload") or body
-        return service.register_uploaded_session_pack(filename=filename, pack_payload=pack_payload)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Error registrando session-pack: {str(e)}")
-
-
-@router.post("/sessions/upload")
-async def upload_duckdb_session_file(
-    request: Request,
-    filename: str = Query(default="uploaded_session.duckdb"),
-    service: TelemetryService = Depends(get_telemetry_service),
-):
-    """
-    Recibe un archivo binario .duckdb de Le Mans Ultimate, valida su esquema,
-    lo guarda en backend/data/ y devuelve el session-pack a 20 Hz.
-    """
-    clean_name = os.path.basename(filename.strip()) or "uploaded_session.duckdb"
-    if not clean_name.endswith(".duckdb"):
-        clean_name = f"{clean_name}.duckdb"
-
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    target_path = DATA_DIR / clean_name
-
-    try:
-        raw_bytes = await request.body()
-        if not raw_bytes or len(raw_bytes) < 1024:
-            raise HTTPException(status_code=400, detail="El archivo .duckdb recibido está vacío o incompleto.")
-
-        target_path.write_bytes(raw_bytes)
-
-        # Validamos que DuckDB pueda abrirlo y que contenga metadatos de LMU
-        repo = TelemetryRepository(str(target_path))
-        try:
-            meta = repo.get_session_metadata()
-            if not meta:
-                raise ValueError("No se encontró tabla de metadata de Le Mans Ultimate en el archivo .duckdb.")
-        finally:
-            repo.close()
-
-        set_active_session(clean_name)
-        return service.get_full_session_pack(step_hz=20)
-    except HTTPException:
-        raise
-    except Exception as e:
-        if target_path.exists() and target_path.name != "Sebring International Raceway_P_2026-10-18T21_03_43Z.duckdb":
-            try:
-                target_path.unlink()
-            except Exception:
-                pass
-        raise HTTPException(status_code=400, detail=f"Archivo .duckdb inválido: {str(e)}")
-
-
 @router.post("/sessions/{filename}")
 def switch_active_session(filename: str):
     """Cambia la sesión activa de DuckDB y reinicia el cursor de reproducción."""
     try:
         new_path = set_active_session(filename)
-        return {
-            "status": "ok",
-            "active": new_path.name,
-            "available_sessions": list_available_sessions(),
-            "cursor": 15.0,
-        }
+        return {"status": "ok", "active": new_path.name, "cursor": 0.0}
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
@@ -259,7 +93,6 @@ def reset_playback_cursor(
 @router.get("/session", response_model=SessionMetadata)
 def get_session_info(service: TelemetryService = Depends(get_telemetry_service)):
     """Devuelve los metadatos de la sesión actual de LMU (incluyendo car_brand)."""
-    require_service_active("ms-session-catalog")
     try:
         return service.get_session_info()
     except Exception as e:
@@ -269,7 +102,6 @@ def get_session_info(service: TelemetryService = Depends(get_telemetry_service))
 @router.get("/setup")
 def get_car_setup(service: TelemetryService = Depends(get_telemetry_service)):
     """Devuelve el JSON parseado del setup del vehículo."""
-    require_service_active("ms-car-setup")
     try:
         return service.get_car_setup()
     except Exception as e:
@@ -333,7 +165,6 @@ def get_full_dashboard(
 @router.get("/track-map", response_model=List[GPSPoint])
 def get_track_map(service: TelemetryService = Depends(get_telemetry_service)):
     """Devuelve la nube de puntos GPS estática para dibujar el mapa del circuito."""
-    require_service_active("ms-track-map")
     try:
         return service.get_track_map()
     except Exception as e:
@@ -374,7 +205,7 @@ async def stream_telemetry(
                 yield f"data: {payload_json}\n\n"
                 await asyncio.sleep(0.2)
         except asyncio.CancelledError:
-            print(f"[SSE {get_node_id()}] Cliente '{client_id}' ({mode}) desconectado")
+            print(f"[SSE {NODE_ID}] Cliente '{client_id}' ({mode}) desconectado")
 
     return StreamingResponse(
         event_generator(),

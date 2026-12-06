@@ -1,10 +1,12 @@
-name: Publish LMU Paddock Backend to GHCR
+name: Publish LMU Paddock Images (P6, P7, P8) to GHCR
 
 on:
   push:
     branches: [ main ]
     paths:
-      - 'Practica6/backend/**'
+      - 'Practica6/**'
+      - 'Practica7/**'
+      - 'Practica8/backend/**'
       - '.github/workflows/publish-backend-ghcr.yml'
   workflow_dispatch:
 
@@ -13,26 +15,53 @@ permissions:
   packages: write
 
 jobs:
-  build-and-push:
+  publish-p6-servicios-web:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Normalize lowercase GitHub owner for GHCR
-        run: echo "OWNER_LC=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+      - uses: actions/checkout@v4
+      - run: echo "OWNER_LC=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push backend image (5 Microservices + Gateway)
-        uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v6
         with:
-          context: ./Practica6/backend
-          file: ./Practica6/backend/Dockerfile
+          context: ./Practica6
+          file: ./Practica6/Dockerfile
+          push: true
+          tags: ghcr.io/${{ env.OWNER_LC }}/lmu-p6-servicios-web:latest
+
+  publish-p7-pwa:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "OWNER_LC=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./Practica7
+          file: ./Practica7/Dockerfile
+          push: true
+          tags: ghcr.io/${{ env.OWNER_LC }}/lmu-p7-pwa:latest
+
+  publish-p8-microservices-backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "OWNER_LC=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./Practica8/backend
+          file: ./Practica8/backend/Dockerfile
           push: true
           tags: ghcr.io/${{ env.OWNER_LC }}/lmu-paddock-backend:latest

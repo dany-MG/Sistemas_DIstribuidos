@@ -1,16 +1,22 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import {
     getApiNodes,
     DATA_NODES,
     getClientId,
-    buildStreamUrl,
-    fetchDashboardData,
-    fetchTrackMap,
+    generateNewClientId,
     fetchClusterStatus,
     resetPlayback,
     switchSession,
     getCarImageUrl,
+    registerTelemetryServiceWorker,
+    loadInitialSessionPackFast,
+    fetchRemoteSessionPack,
+    registerSessionPackOnServer,
+    uploadRawDuckdbFileToServer,
+    syncClientStateWithServer,
 } from '../services/api';
+import { TelemetryClientEngine } from '../services/telemetryEngine';
+import { parseDuckdbFileInBrowser } from '../services/duckdbClientReader';
 import { LineChart, Line, YAxis, ResponsiveContainer } from 'recharts';
 
 const formatTime = (timeInSeconds) => {
@@ -326,7 +332,7 @@ const ClusterModal = ({ clusterInfo, currentClientId, onRefresh, onClose }) => {
 
 export default function Dashboard() {
     const [apiNodes] = useState(() => getApiNodes());
-    const [clientId] = useState(() => getClientId());
+    const [clientId, setClientId] = useState(() => getClientId());
     const [playbackMode, setPlaybackMode] = useState('sync'); // 'sync' | 'independent'
     const [selectedApiNodeUrl, setSelectedApiNodeUrl] = useState(() => getApiNodes()[0].baseUrl);
     const [selectedDataNode, setSelectedDataNode] = useState('auto');
@@ -336,30 +342,179 @@ export default function Dashboard() {
     const [clusterStatus, setClusterStatus] = useState(null);
     const [loading, setLoading] = useState(true);
     const [connectionError, setConnectionError] = useState(false);
+    const [backendOnline, setBackendOnline] = useState(false);
+    const [activeClientsCount, setActiveClientsCount] = useState(1);
+    const [roomSyncTimeDisplay, setRoomSyncTimeDisplay] = useState(15.0);
     const [telemetryHistory, setTelemetryHistory] = useState([]);
     const [isPaused, setIsPaused] = useState(false);
     const [showSetupModal, setShowSetupModal] = useState(false);
     const [showClusterModal, setShowClusterModal] = useState(false);
+    const [duckdbUploadStatus, setDuckdbUploadStatus] = useState('');
 
+    // Referencias separadas: Reloj Maestro Sincronizado de la Sala (sync) vs Reloj Independiente del Cliente (independent)
+    const engineRef = useRef(null);
+    const syncCursorRef = useRef(15.0);
+    const indCursorRef = useRef(15.0);
+    const lastServerResetTsRef = useRef(0.0);
+    const broadcastChannelRef = useRef(null);
+    const localPeersRef = useRef({});
+    const serverClientsRef = useRef([]);
+    const loadedPacksRef = useRef({});
+    const activeSessionNameRef = useRef('');
+    const fileInputRef = useRef(null);
+
+    const syncMetaRef = useRef({
+        api_node_id: 'api-node-1',
+        data_node_id: 'data-node-1',
+        active_clients_count: 1,
+        playback_mode: 'sync',
+    });
+
+    const getActiveCursor = (mode = playbackMode) => {
+        return mode === 'sync' ? syncCursorRef.current : indCursorRef.current;
+    };
+
+    const recomputeConnectedClients = () => {
+        const now = Date.now();
+        const peers = localPeersRef.current;
+        for (const pid of Object.keys(peers)) {
+            if (now - peers[pid].lastSeen > 3500) {
+                delete peers[pid];
+            }
+        }
+
+        const currentNodeObj = apiNodes.find(n => n.baseUrl === selectedApiNodeUrl);
+        const selfEntry = {
+            client_id: clientId,
+            mode: playbackMode,
+            cursor_s: Number(getActiveCursor().toFixed(1)),
+            api_node: syncMetaRef.current.api_node_id || currentNodeObj?.id || 'api-node-1',
+            data_node: syncMetaRef.current.data_node_id || (selectedDataNode === 'auto' ? 'data-node-1' : selectedDataNode),
+        };
+
+        const mergedMap = new Map();
+        for (const sc of serverClientsRef.current) {
+            if (sc && sc.client_id) {
+                mergedMap.set(sc.client_id, sc);
+            }
+        }
+        for (const [pid, pinfo] of Object.entries(peers)) {
+            mergedMap.set(pid, {
+                client_id: pid,
+                mode: pinfo.mode || 'sync',
+                cursor_s: Number((pinfo.cursor_s ?? 15.0).toFixed(1)),
+                api_node: pinfo.api_node || 'api-node-1',
+                data_node: pinfo.data_node || 'data-node-1',
+            });
+        }
+        mergedMap.set(clientId, selfEntry);
+
+        const mergedList = Array.from(mergedMap.values());
+        const totalCount = Math.max(1, mergedList.length);
+
+        syncMetaRef.current.active_clients_count = totalCount;
+        setActiveClientsCount(totalCount);
+
+        setClusterStatus(prev => ({
+            ...(prev || {
+                current_api_node: selfEntry.api_node,
+                state_backend: backendOnline ? 'ipc_shared_store' : 'browser_broadcast_mesh',
+                api_nodes: [
+                    { node_id: 'api-node-1', role: 'api', url: apiNodes[0]?.baseUrl || '', status: 'online' },
+                    { node_id: 'api-node-2', role: 'api', url: apiNodes[1]?.baseUrl || '', status: 'online' },
+                ],
+                data_nodes: [
+                    { node_id: 'data-node-1', role: 'data', url: 'internal://data-node-1', status: 'online' },
+                    { node_id: 'data-node-2', role: 'data', url: 'internal://data-node-2', status: 'online' },
+                ],
+            }),
+            sync_cursor_s: Number(syncCursorRef.current.toFixed(1)),
+            connected_clients: mergedList,
+        }));
+    };
+
+    const applyPackPayload = (packPayload, mode) => {
+        const actualPayload = packPayload?.packData ? packPayload.packData : packPayload;
+        if (!actualPayload || !actualPayload.telemetry_pack) return false;
+
+        const engine = new TelemetryClientEngine(actualPayload.telemetry_pack);
+        engineRef.current = engine;
+
+        syncCursorRef.current = engine.clampCursor(syncCursorRef.current);
+        indCursorRef.current = engine.clampCursor(indCursorRef.current);
+
+        const resolvedApiNode =
+            actualPayload.api_node_id ||
+            actualPayload.cluster?.current_api_node ||
+            syncMetaRef.current.api_node_id;
+        const resolvedDataNode =
+            actualPayload.data_node_id || syncMetaRef.current.data_node_id;
+
+        syncMetaRef.current = {
+            ...syncMetaRef.current,
+            api_node_id: resolvedApiNode,
+            data_node_id: resolvedDataNode,
+            playback_mode: mode,
+        };
+
+        const activeCur = mode === 'sync' ? syncCursorRef.current : indCursorRef.current;
+        const initialSnapshot = engine.computeSnapshotAt(activeCur, syncMetaRef.current);
+
+        setTrackCoords(actualPayload.track_map || []);
+        if (actualPayload.cluster) {
+            setClusterStatus(actualPayload.cluster);
+        }
+
+        const sessionFilename =
+            actualPayload.active_session_file ||
+            'Sebring International Raceway_P_2026-10-18T21_03_43Z.duckdb';
+        activeSessionNameRef.current = sessionFilename;
+        loadedPacksRef.current[sessionFilename] = actualPayload;
+
+        const knownSessions = Array.from(
+            new Set([
+                ...(actualPayload.available_sessions || []),
+                ...Object.keys(loadedPacksRef.current),
+                sessionFilename,
+            ])
+        );
+
+        setData({
+            status: 'Session Pack Loaded (20 Hz Client Engine)',
+            session: actualPayload.session || {},
+            setup: actualPayload.setup || {},
+            available_sessions: knownSessions,
+            active_session_file: sessionFilename,
+            current_telemetry: initialSnapshot,
+        });
+        setTelemetryHistory(preset => (preset && preset.length > 0 ? preset : initialSnapshot ? [initialSnapshot] : []));
+        return true;
+    };
+
+    // 1. Registro del Service Worker y carga instantánea del Session Pack a 20 Hz
     useEffect(() => {
         let isMounted = true;
+        registerTelemetryServiceWorker();
 
         const initializePitWall = async () => {
-            const [mapPoints, initialData] = await Promise.all([
-                fetchTrackMap(selectedApiNodeUrl),
-                fetchDashboardData(selectedApiNodeUrl, clientId, playbackMode, selectedDataNode)
-            ]);
+            const packPayload = await loadInitialSessionPackFast(selectedApiNodeUrl, selectedDataNode);
+            if (!isMounted) return;
 
-            if (isMounted && initialData) {
-                setTrackCoords(mapPoints || []);
-                setData(initialData);
-                setClusterStatus(initialData.cluster || null);
-                setTelemetryHistory(initialData.current_telemetry ? [initialData.current_telemetry] : []);
+            if (packPayload && applyPackPayload(packPayload, playbackMode)) {
                 setLoading(false);
-            } else if (isMounted) {
+            } else {
                 setConnectionError(true);
                 setLoading(false);
             }
+
+            // Revalidación silenciosa con el backend de Render una vez que despierte
+            fetchRemoteSessionPack(selectedApiNodeUrl, selectedDataNode).then((remotePack) => {
+                if (isMounted && remotePack && remotePack.telemetry_pack) {
+                    setBackendOnline(true);
+                    setConnectionError(false);
+                    applyPackPayload(remotePack, playbackMode);
+                }
+            });
         };
 
         initializePitWall();
@@ -369,75 +524,438 @@ export default function Dashboard() {
         };
     }, []);
 
-    // Conexión SSE con soporte Multi-Cliente (mode='sync'|'independent'), Multi-Servidor y Failover automático
+    // 2. Malla Local Multi-Pestaña (BroadcastChannel) para detección instantánea de clientes y reloj compartido (<10 ms)
     useEffect(() => {
-        if (loading || isPaused) return;
+        if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return;
 
-        const streamUrl = buildStreamUrl(selectedApiNodeUrl, clientId, playbackMode, selectedDataNode);
-        const eventSource = new EventSource(streamUrl);
+        const instanceUuid = Math.random().toString(36).slice(2);
+        const bc = new BroadcastChannel('lmu_paddock_room_sync');
+        broadcastChannelRef.current = bc;
 
-        eventSource.onmessage = (event) => {
-            const liveTelemetry = JSON.parse(event.data);
-            setData(prevData => prevData ? ({
-                ...prevData,
-                current_telemetry: liveTelemetry
-            }) : prevData);
-            setTelemetryHistory(prevHistory => {
-                const newHistory = [...prevHistory, liveTelemetry];
-                return newHistory.slice(-100);
+        const sendLocalHeartbeat = () => {
+            const currentNodeObj = apiNodes.find(n => n.baseUrl === selectedApiNodeUrl);
+            bc.postMessage({
+                type: 'HEARTBEAT',
+                instanceUuid,
+                clientId,
+                mode: playbackMode,
+                cursor_s: getActiveCursor(),
+                syncCursor_s: syncCursorRef.current,
+                api_node: syncMetaRef.current.api_node_id || currentNodeObj?.id || 'api-node-1',
+                data_node: syncMetaRef.current.data_node_id || (selectedDataNode === 'auto' ? 'data-node-1' : selectedDataNode),
+                ts: Date.now(),
             });
-            setConnectionError(false);
         };
 
-        eventSource.onerror = () => {
-            setConnectionError(true);
-            eventSource.close();
-            // Failover automático al otro Servidor API del clúster tras 1.2s si el nodo actual cae
-            const fallbackNode = apiNodes.find(n => n.baseUrl !== selectedApiNodeUrl);
-            if (fallbackNode) {
-                setTimeout(() => {
-                    setSelectedApiNodeUrl(fallbackNode.baseUrl);
-                }, 1200);
+        bc.onmessage = (ev) => {
+            const msg = ev.data;
+            if (!msg || msg.instanceUuid === instanceUuid) return;
+
+            // Si el usuario duplicó la pestaña y heredó el mismo clientId, generamos un ID nuevo automáticamente
+            if (msg.clientId === clientId) {
+                const newCid = generateNewClientId();
+                setClientId(newCid);
+                return;
+            }
+
+            if (msg.type === 'HEARTBEAT') {
+                localPeersRef.current[msg.clientId] = {
+                    client_id: msg.clientId,
+                    mode: msg.mode,
+                    cursor_s: msg.cursor_s,
+                    api_node: msg.api_node,
+                    data_node: msg.data_node,
+                    lastSeen: Date.now(),
+                };
+
+                // Si ambos clientes están en modo sincronizado y aún no hay servidor externo guiando, alineamos el reloj
+                if (!backendOnline && msg.mode === 'sync' && typeof msg.syncCursor_s === 'number') {
+                    if (msg.syncCursor_s > syncCursorRef.current + 0.3) {
+                        syncCursorRef.current = msg.syncCursor_s;
+                    }
+                }
+                recomputeConnectedClients();
+            } else if (msg.type === 'RESET_SYNC') {
+                syncCursorRef.current = typeof msg.cursor_s === 'number' ? msg.cursor_s : 15.0;
+                if (playbackMode === 'sync') {
+                    setTelemetryHistory([]);
+                }
+                recomputeConnectedClients();
+            } else if (msg.type === 'SESSION_SWITCH' && msg.packPayload) {
+                syncCursorRef.current = 15.0;
+                indCursorRef.current = 15.0;
+                setTelemetryHistory([]);
+                applyPackPayload(msg.packPayload, playbackMode);
+            } else if (msg.type === 'LEAVE') {
+                delete localPeersRef.current[msg.clientId];
+                recomputeConnectedClients();
             }
         };
 
-        return () => {
-            eventSource.close();
+        sendLocalHeartbeat();
+        const hbInterval = setInterval(() => {
+            sendLocalHeartbeat();
+            recomputeConnectedClients();
+        }, 700);
+
+        const handleUnload = () => {
+            try {
+                bc.postMessage({ type: 'LEAVE', instanceUuid, clientId });
+            } catch {}
         };
-    }, [loading, isPaused, selectedApiNodeUrl, clientId, playbackMode, selectedDataNode]);
+        window.addEventListener('beforeunload', handleUnload);
+
+        return () => {
+            clearInterval(hbInterval);
+            window.removeEventListener('beforeunload', handleUnload);
+            handleUnload();
+            bc.close();
+        };
+    }, [clientId, playbackMode, selectedApiNodeUrl, selectedDataNode, backendOnline]);
+
+    // 3. Motor de Telemetría en el Cliente a 20 Hz (50 ms) con Delta-Time Real (1.0x exacto)
+    useEffect(() => {
+        if (loading) return;
+
+        let lastPerfNow = performance.now();
+
+        const tickInterval = setInterval(() => {
+            const now = performance.now();
+            const dt = Math.min(0.25, Math.max(0.001, (now - lastPerfNow) / 1000.0));
+            lastPerfNow = now;
+
+            const engine = engineRef.current;
+            if (!engine) return;
+
+            // El reloj maestro de la sala (syncCursorRef) SIEMPRE avanza en tiempo real 1.0x
+            syncCursorRef.current = engine.advanceCursor(syncCursorRef.current, dt);
+            setRoomSyncTimeDisplay(syncCursorRef.current);
+
+            if (isPaused) return;
+
+            if (playbackMode === 'independent') {
+                indCursorRef.current = engine.advanceCursor(indCursorRef.current, dt);
+            }
+
+            const activeCursor = playbackMode === 'sync' ? syncCursorRef.current : indCursorRef.current;
+            const liveTelemetry = engine.computeSnapshotAt(activeCursor, {
+                ...syncMetaRef.current,
+                playback_mode: playbackMode,
+            });
+
+            if (liveTelemetry) {
+                setData(prevData => prevData ? ({
+                    ...prevData,
+                    current_telemetry: liveTelemetry,
+                }) : prevData);
+
+                setTelemetryHistory(prevHistory => {
+                    const nextHistory = [...prevHistory, liveTelemetry];
+                    return nextHistory.slice(-160); // 8 segundos de ventana a 20 Hz
+                });
+            }
+        }, 50);
+
+        return () => clearInterval(tickInterval);
+    }, [loading, isPaused, playbackMode]);
+
+    // 4. Sincronización ultraligera de reloj y presencia con el Servidor cada 1.5s
+    useEffect(() => {
+        if (loading) return;
+        let isMounted = true;
+
+        const syncWithBackend = async () => {
+            const engine = engineRef.current;
+            const durationSec = engine ? engine.durationSec : 649.5;
+            const activeCursor = playbackMode === 'sync' ? syncCursorRef.current : indCursorRef.current;
+
+            const syncResp = await syncClientStateWithServer(
+                selectedApiNodeUrl,
+                clientId,
+                playbackMode,
+                activeCursor,
+                selectedDataNode,
+                durationSec
+            );
+
+            if (!isMounted) return;
+
+            if (syncResp) {
+                setBackendOnline(true);
+                setConnectionError(false);
+
+                // Detectamos si alguien pulsó REINICIAR (SALA) en otro cliente conectado al servidor
+                if (
+                    typeof syncResp.sync_reset_ts === 'number' &&
+                    syncResp.sync_reset_ts > lastServerResetTsRef.current &&
+                    lastServerResetTsRef.current > 0
+                ) {
+                    syncCursorRef.current = 15.0;
+                    if (playbackMode === 'sync') {
+                        setTelemetryHistory([]);
+                    }
+                }
+                if (typeof syncResp.sync_reset_ts === 'number') {
+                    lastServerResetTsRef.current = syncResp.sync_reset_ts;
+                }
+
+                // Actualizamos siempre la referencia del reloj maestro de la sala desde el servidor
+                if (typeof syncResp.sync_cursor_s === 'number') {
+                    const drift = Math.abs(syncCursorRef.current - syncResp.sync_cursor_s);
+                    if (drift > 0.45) {
+                        syncCursorRef.current = syncResp.sync_cursor_s;
+                    }
+                }
+
+                if (Array.isArray(syncResp.connected_clients)) {
+                    serverClientsRef.current = syncResp.connected_clients;
+                }
+
+                // Si otro cliente en la sala seleccionó o subió otro archivo .duckdb, sincronizamos la sesión
+                if (
+                    syncResp.active_session_file &&
+                    activeSessionNameRef.current &&
+                    syncResp.active_session_file !== activeSessionNameRef.current
+                ) {
+                    activeSessionNameRef.current = syncResp.active_session_file;
+                    if (loadedPacksRef.current[syncResp.active_session_file]) {
+                        applyPackPayload(loadedPacksRef.current[syncResp.active_session_file], playbackMode);
+                    } else {
+                        fetchRemoteSessionPack(
+                            selectedApiNodeUrl,
+                            selectedDataNode,
+                            syncResp.active_session_file
+                        ).then((newPack) => {
+                            if (isMounted && newPack && newPack.telemetry_pack) {
+                                syncCursorRef.current = 15.0;
+                                setTelemetryHistory([]);
+                                applyPackPayload(newPack, playbackMode);
+                            }
+                        });
+                    }
+                } else if (Array.isArray(syncResp.available_sessions) && syncResp.available_sessions.length > 0) {
+                    setData(prev => {
+                        if (!prev) return prev;
+                        const merged = Array.from(
+                            new Set([
+                                ...(prev.available_sessions || []),
+                                ...syncResp.available_sessions,
+                                ...Object.keys(loadedPacksRef.current),
+                            ])
+                        );
+                        if (merged.length === (prev.available_sessions || []).length) return prev;
+                        return { ...prev, available_sessions: merged };
+                    });
+                }
+
+                syncMetaRef.current = {
+                    ...syncMetaRef.current,
+                    api_node_id: syncResp.api_node_id || 'api-node-1',
+                    data_node_id: syncResp.data_node_id || (selectedDataNode === 'auto' ? 'data-node-1' : selectedDataNode),
+                    playback_mode: playbackMode,
+                };
+                recomputeConnectedClients();
+            } else {
+                setBackendOnline(false);
+                const currentNodeObj = apiNodes.find(n => n.baseUrl === selectedApiNodeUrl);
+                syncMetaRef.current = {
+                    ...syncMetaRef.current,
+                    api_node_id: currentNodeObj?.id || 'api-node-1',
+                    data_node_id: selectedDataNode === 'auto' ? 'data-node-1' : selectedDataNode,
+                    playback_mode: playbackMode,
+                };
+                recomputeConnectedClients();
+
+                const fallbackNode = apiNodes.find(n => n.baseUrl !== selectedApiNodeUrl);
+                if (fallbackNode) {
+                    setSelectedApiNodeUrl(fallbackNode.baseUrl);
+                }
+            }
+        };
+
+        syncWithBackend();
+        const syncTimer = setInterval(syncWithBackend, 1500);
+
+        return () => {
+            isMounted = false;
+            clearInterval(syncTimer);
+        };
+    }, [loading, selectedApiNodeUrl, clientId, playbackMode, selectedDataNode]);
 
     const handleRefreshCluster = async () => {
         const status = await fetchClusterStatus(selectedApiNodeUrl);
-        if (status) setClusterStatus(status);
+        if (status) {
+            if (Array.isArray(status.connected_clients)) {
+                serverClientsRef.current = status.connected_clients;
+            }
+            setBackendOnline(true);
+            recomputeConnectedClients();
+        } else {
+            recomputeConnectedClients();
+        }
     };
 
     const handleResetPlayback = async () => {
-        await resetPlayback(selectedApiNodeUrl, clientId, playbackMode);
+        const engine = engineRef.current;
+        const startSec = engine ? engine.getStartTime() : 15.0;
+
+        if (playbackMode === 'sync') {
+            syncCursorRef.current = startSec;
+            if (broadcastChannelRef.current) {
+                try {
+                    broadcastChannelRef.current.postMessage({
+                        type: 'RESET_SYNC',
+                        clientId,
+                        cursor_s: startSec,
+                    });
+                } catch {}
+            }
+        } else {
+            indCursorRef.current = startSec;
+        }
+
         setTelemetryHistory([]);
+        await resetPlayback(selectedApiNodeUrl, clientId, playbackMode);
     };
 
     const handleToggleMode = (newMode) => {
         if (newMode === playbackMode) return;
+
+        // Si pasa de Sincronizado a Independiente, arranca su cursor independiente desde el segundo actual
+        // pero a partir de ese momento queda desacoplado de la sala (puede reiniciar, pausar o arrastrar la barra)
+        if (newMode === 'independent' && playbackMode === 'sync') {
+            indCursorRef.current = syncCursorRef.current;
+        }
+
         setPlaybackMode(newMode);
+        syncMetaRef.current = {
+            ...syncMetaRef.current,
+            playback_mode: newMode,
+        };
         setTelemetryHistory([]);
+
+        const engine = engineRef.current;
+        if (engine) {
+            const targetCursor = newMode === 'sync' ? syncCursorRef.current : indCursorRef.current;
+            const snap = engine.computeSnapshotAt(targetCursor, {
+                ...syncMetaRef.current,
+                playback_mode: newMode,
+            });
+            setData(prev => prev ? ({ ...prev, current_telemetry: snap }) : prev);
+        }
+    };
+
+    const handleScrubIndependentTime = (newTimeSec) => {
+        const numericSec = Number(newTimeSec);
+        if (!Number.isFinite(numericSec)) return;
+        if (playbackMode !== 'independent') {
+            setPlaybackMode('independent');
+            syncMetaRef.current.playback_mode = 'independent';
+        }
+        indCursorRef.current = numericSec;
+        const engine = engineRef.current;
+        if (engine) {
+            const snap = engine.computeSnapshotAt(numericSec, {
+                ...syncMetaRef.current,
+                playback_mode: 'independent',
+            });
+            setData(prev => prev ? ({ ...prev, current_telemetry: snap }) : prev);
+        }
     };
 
     const handleSessionChange = async (e) => {
         const newSession = e.target.value;
-        if (!newSession) return;
-        setLoading(true);
-        await switchSession(newSession, selectedApiNodeUrl);
-        const [mapPoints, initialData] = await Promise.all([
-            fetchTrackMap(selectedApiNodeUrl),
-            fetchDashboardData(selectedApiNodeUrl, clientId, playbackMode, selectedDataNode)
-        ]);
-        if (initialData) {
-            setTrackCoords(mapPoints || []);
-            setData(initialData);
-            setClusterStatus(initialData.cluster || null);
-            setTelemetryHistory(initialData.current_telemetry ? [initialData.current_telemetry] : []);
+        if (!newSession || newSession === activeSessionNameRef.current) return;
+
+        syncCursorRef.current = 15.0;
+        indCursorRef.current = 15.0;
+        setTelemetryHistory([]);
+
+        // Si ya tenemos el paquete de esa sesión en memoria del cliente, cambiamos en 0 ms
+        if (loadedPacksRef.current[newSession]) {
+            const cachedPack = loadedPacksRef.current[newSession];
+            applyPackPayload(cachedPack, playbackMode);
+            if (broadcastChannelRef.current) {
+                try {
+                    broadcastChannelRef.current.postMessage({
+                        type: 'SESSION_SWITCH',
+                        clientId,
+                        packPayload: cachedPack,
+                    });
+                } catch {}
+            }
+            switchSession(newSession, selectedApiNodeUrl).catch(() => {});
+            return;
         }
-        setLoading(false);
+
+        setDuckdbUploadStatus(`Cambiando a sesión ${newSession}...`);
+        await switchSession(newSession, selectedApiNodeUrl);
+        const remotePack = await fetchRemoteSessionPack(selectedApiNodeUrl, selectedDataNode, newSession);
+        if (remotePack) {
+            applyPackPayload(remotePack, playbackMode);
+            if (broadcastChannelRef.current) {
+                try {
+                    broadcastChannelRef.current.postMessage({
+                        type: 'SESSION_SWITCH',
+                        clientId,
+                        packPayload: remotePack,
+                    });
+                } catch {}
+            }
+        }
+        setDuckdbUploadStatus('');
+    };
+
+    const handleUploadDuckdbFile = async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        e.target.value = '';
+
+        try {
+            // 1. Procesamos el archivo .duckdb en el navegador con DuckDB-Wasm (0 carga pesada al servidor)
+            const localPackPayload = await parseDuckdbFileInBrowser(file, 20, (msg) => {
+                setDuckdbUploadStatus(msg);
+            });
+
+            syncCursorRef.current = 15.0;
+            indCursorRef.current = 15.0;
+            setTelemetryHistory([]);
+            applyPackPayload(localPackPayload, playbackMode);
+
+            if (broadcastChannelRef.current) {
+                try {
+                    broadcastChannelRef.current.postMessage({
+                        type: 'SESSION_SWITCH',
+                        clientId,
+                        packPayload: localPackPayload,
+                    });
+                } catch {}
+            }
+
+            setDuckdbUploadStatus('Sincronizando sesión con el servidor de la sala...');
+            await registerSessionPackOnServer(file.name, localPackPayload, selectedApiNodeUrl);
+            setDuckdbUploadStatus('');
+        } catch (wasmErr) {
+            console.warn('Fallback a subida directa al servidor tras error en DuckDB-Wasm:', wasmErr);
+            setDuckdbUploadStatus(`Subiendo ${file.name} al servidor DuckDB...`);
+            const uploadedPack = await uploadRawDuckdbFileToServer(file, selectedApiNodeUrl);
+            if (uploadedPack && uploadedPack.telemetry_pack) {
+                syncCursorRef.current = 15.0;
+                indCursorRef.current = 15.0;
+                setTelemetryHistory([]);
+                applyPackPayload(uploadedPack, playbackMode);
+                if (broadcastChannelRef.current) {
+                    try {
+                        broadcastChannelRef.current.postMessage({
+                            type: 'SESSION_SWITCH',
+                            clientId,
+                            packPayload: uploadedPack,
+                        });
+                    } catch {}
+                }
+            }
+            setDuckdbUploadStatus('');
+        }
     };
 
     // Matemáticas de Proyección Cartográfica (Se calcula solo cuando carga el mapa)
@@ -499,6 +1017,13 @@ export default function Dashboard() {
 
     return (
         <div className="min-h-screen bg-neutral-950 text-neutral-100 p-6 font-sans">
+            {duckdbUploadStatus && (
+                <div className="bg-cyan-500/20 border border-cyan-500 text-cyan-200 p-2.5 mb-4 rounded text-xs font-mono animate-pulse flex justify-between items-center">
+                    <span>DUCKDB-WASM CLIENT ENGINE: {duckdbUploadStatus}</span>
+                    <span>20 Hz TELEMETRY EXTRACTOR</span>
+                </div>
+            )}
+
             {connectionError && (
                 <div className="bg-amber-500/20 border border-amber-500 text-amber-300 p-2 mb-4 rounded text-xs font-mono animate-pulse flex justify-between items-center">
                     <span>CONMUTACIÓN DE NODO: Reconectando flujo de telemetría con otro servidor activo del clúster...</span>
@@ -534,7 +1059,18 @@ export default function Dashboard() {
                             </span>
 
                             <span className="px-2 py-1 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-300">
-                                CLIENTES EN SALA: <strong>{tel.active_clients_count || 1}</strong>
+                                CLIENTES EN SALA: <strong>{Math.max(activeClientsCount, tel.active_clients_count || 1)}</strong>
+                            </span>
+
+                            <span
+                                className={`px-2 py-1 rounded border text-[10px] font-bold ${
+                                    backendOnline
+                                        ? 'bg-cyan-500/10 border-cyan-500/30 text-cyan-300'
+                                        : 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                                }`}
+                                title="El procesamiento pesado de telemetría corre a 20 Hz en el navegador (Client Engine + Service Worker)"
+                            >
+                                {backendOnline ? '20Hz SW + RENDER SYNC ONLINE' : '20Hz SW EDGE (LOCAL MESH)'}
                             </span>
 
                             {/* Switch Sincronizado vs Independiente */}
@@ -561,6 +1097,31 @@ export default function Dashboard() {
                                 >
                                     MODO INDEPENDIENTE
                                 </button>
+                            </div>
+
+                            {/* Control de Línea de Tiempo y Comparador de Relojes (Sala vs Cliente) */}
+                            <div className="flex items-center gap-2 bg-neutral-950 border border-neutral-800 rounded px-2.5 py-1">
+                                <span className="text-[10px] text-neutral-400">
+                                    SALA: <strong className="text-emerald-400">T+{roomSyncTimeDisplay.toFixed(1)}s</strong>
+                                </span>
+                                {playbackMode === 'independent' && (
+                                    <>
+                                        <span className="text-neutral-600">|</span>
+                                        <span className="text-[10px] text-purple-300">
+                                            MÍO: <strong>T+{(tel.session_time_s ?? 15.0).toFixed(1)}s</strong>
+                                        </span>
+                                        <input
+                                            type="range"
+                                            min="15"
+                                            max={Math.floor(engineRef.current?.durationSec || 649)}
+                                            step="0.5"
+                                            value={tel.session_time_s ?? 15}
+                                            onChange={(e) => handleScrubIndependentTime(e.target.value)}
+                                            className="w-24 accent-purple-500 cursor-pointer"
+                                            title="Desplazar libremente mi línea de tiempo independiente sin afectar a la sala"
+                                        />
+                                    </>
+                                )}
                             </div>
                         </div>
 
@@ -678,21 +1239,42 @@ export default function Dashboard() {
 
                         {/* Derecha: Controles, Clima, Temperaturas y Estado de Red */}
                         <div className="flex flex-wrap items-center gap-4 self-start xl:self-center bg-neutral-950 p-3 rounded-lg border border-neutral-800 w-full xl:w-auto justify-between">
-                            {/* Selector de sesión si hay archivos .duckdb */}
-                            {data.available_sessions?.length > 0 && (
+                            {/* Selector y Cargador de archivos .duckdb de Le Mans Ultimate */}
+                            <div className="flex items-end gap-2">
                                 <div className="flex flex-col">
-                                    <span className="text-[9px] text-neutral-500 font-mono uppercase">Recurso .duckdb</span>
+                                    <span className="text-[9px] text-neutral-500 font-mono uppercase">
+                                        Sesión Telemetría (.duckdb)
+                                    </span>
                                     <select
                                         value={data.active_session_file || ""}
                                         onChange={handleSessionChange}
-                                        className="bg-neutral-900 border border-neutral-800 rounded px-2 py-1 text-[11px] font-mono text-neutral-200 max-w-[180px] truncate"
+                                        className="bg-neutral-900 border border-neutral-800 rounded px-2 py-1.5 text-[11px] font-mono text-cyan-300 font-semibold max-w-[210px] truncate cursor-pointer"
+                                        title={data.active_session_file || "Seleccionar archivo .duckdb"}
                                     >
-                                        {data.available_sessions.map((file) => (
-                                            <option key={file} value={file}>{file.replace('.duckdb', '')}</option>
+                                        {(data.available_sessions || [data.active_session_file || "sebring_session.duckdb"]).map((file) => (
+                                            <option key={file} value={file}>
+                                                {file.replace(/\.duckdb$/i, '')}
+                                            </option>
                                         ))}
                                     </select>
                                 </div>
-                            )}
+
+                                <input
+                                    ref={fileInputRef}
+                                    type="file"
+                                    accept=".duckdb,.db"
+                                    onChange={handleUploadDuckdbFile}
+                                    className="hidden"
+                                />
+                                <button
+                                    onClick={() => fileInputRef.current?.click()}
+                                    disabled={Boolean(duckdbUploadStatus)}
+                                    className="px-2.5 py-1.5 rounded text-[10px] font-mono font-bold bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/40 transition cursor-pointer disabled:opacity-50"
+                                    title="Seleccionar cualquier archivo .duckdb grabado por Le Mans Ultimate desde tu equipo (procesado con DuckDB-Wasm)"
+                                >
+                                    {duckdbUploadStatus ? "PROCESANDO..." : "+ CARGAR .DUCKDB"}
+                                </button>
+                            </div>
 
                             {/* Botones de Ingeniería (Setup + Controles de Playback) */}
                             <div className="flex items-center gap-2">
@@ -902,7 +1484,7 @@ export default function Dashboard() {
                                     Analysis Channels
                                 </h2>
                                 <span className="text-[10px] font-mono text-neutral-500">
-                                    Ventana: {telemetryHistory.length} muestras (5 Hz)
+                                    Ventana: {telemetryHistory.length} muestras (20 Hz • 50 ms)
                                 </span>
                             </div>
                             
@@ -1020,7 +1602,7 @@ export default function Dashboard() {
                                             />
                                             {carPos && (
                                                 <g>
-                                                    <circle cx={carPos.x} cy={carPos.y} r="6" fill="#22c55e" fillOpacity="0.3" className="animate-ping" />
+                                                    <circle cx={carPos.x} cy={carPos.y} r="6" fill="#22c55e" fillOpacity="0.3"/>
                                                     <circle cx={carPos.x} cy={carPos.y} r="4" fill="#22c55e" stroke="#ffffff" strokeWidth="1.5" />
                                                 </g>
                                             )}
