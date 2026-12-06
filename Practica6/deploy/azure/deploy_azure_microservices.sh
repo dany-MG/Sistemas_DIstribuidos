@@ -77,8 +77,8 @@ deploy_aca_ms() {
         --memory "$mem" \
         --min-replicas 0 \
         --max-replicas 1 \
-        --command "uvicorn" \
-        --args "$module_path" "--host" "0.0.0.0" "--port" "8080" \
+        --command '["uvicorn"]' \
+        --args "[\"${module_path}\",\"--host\",\"0.0.0.0\",\"--port\",\"8080\"]" \
         --env-vars "${env_args[@]}" \
         --output none
 
@@ -128,8 +128,8 @@ az containerapp create \
     --memory "1.0Gi" \
     --min-replicas 0 \
     --max-replicas 1 \
-    --command "uvicorn" \
-    --args "gateway_main:app" "--host" "0.0.0.0" "--port" "8080" \
+    --command '["uvicorn"]' \
+    --args '["gateway_main:app","--host","0.0.0.0","--port","8080"]' \
     --env-vars "${GW_ENV_ARGS[@]}" \
     --output none
 
