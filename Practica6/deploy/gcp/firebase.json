@@ -1,6 +1,6 @@
 {
   "hosting": {
-    "public": "../../frontend/paddock-dashboard/dist",
+    "public": "public",
     "ignore": [
       "firebase.json",
       "**/.*",

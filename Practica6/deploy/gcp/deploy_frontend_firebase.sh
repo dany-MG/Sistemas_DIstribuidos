@@ -37,6 +37,8 @@ echo "=== [1/2] Compilando PWA Astro con PUBLIC_BACKEND_URL=$PUBLIC_BACKEND_URL 
 "${PNPM_BIN[@]}" --dir "$FRONTEND_DIR" install --frozen-lockfile
 "${PNPM_BIN[@]}" --dir "$FRONTEND_DIR" run build
 
-echo "=== [2/2] Desplegando en Firebase Hosting (proyecto: $PROJECT_ID) ==="
+echo "=== [2/2] Copiando dist/ a deploy/gcp/public y desplegando en Firebase Hosting (proyecto: $PROJECT_ID) ==="
+rm -rf "$SCRIPT_DIR/public"
+cp -r "$FRONTEND_DIR/dist" "$SCRIPT_DIR/public"
 cd "$SCRIPT_DIR"
 "${FIREBASE_BIN[@]}" deploy --only hosting --project "$PROJECT_ID"
