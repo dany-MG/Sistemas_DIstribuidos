@@ -1,13 +1,23 @@
-# Registro de Despliegues en la Nube e Incidentes Resueltos — LMU Paddock Dashboard (Practica6)
+# Registro de Despliegues en la Nube e Incidentes Resueltos — LMU Paddock Dashboard (Prácticas 6, 7 y 8)
 
-Este archivo documenta las URLs públicas, configuraciones verificadas, incidentes reales encontrados durante el despliegue y las soluciones aplicadas en cada proveedor de nube bajo capa gratuita (**$0 USD**) con la arquitectura **Opción B (5 Microservicios Independientes + API Gateway)** para el reporte final.
+Este archivo documenta las **9 URLs públicas verificadas (3 versiones × 3 nubes)**, las configuraciones aplicadas bajo capa gratuita (**$0 USD**), la recuperación de versiones desde Git (`6b8213d` para P6, `214c4b5` para P7 y versión actual para P8) y todos los incidentes reales resueltos para el reporte final.
+
+## Matriz Maestra de los 9 Despliegues Verificados ($0.00 USD)
+
+| Versión / Arquitectura | AWS (`us-east-2`) | GCP (`us-central1`) | Microsoft Azure IPN (`eastus2`) |
+| :--- | :--- | :--- | :--- |
+| **Práctica 6 — Servicios Web** (`Practica6/`, commit `6b8213d`) | `https://djrn34l6x5ha4.cloudfront.net` | `https://lmu-p6-servicios-web-431365095799.us-central1.run.app` | `https://lmu-p6-servicios-web.ashymushroom-197026ed.eastus2.azurecontainerapps.io` |
+| **Práctica 7 — Aplicación Web Progresiva / PWA** (`Practica7/`, commit `214c4b5`) | `https://d1cmfvv8l19r8.cloudfront.net` | `https://lmu-p7-pwa-431365095799.us-central1.run.app` | `https://lmu-p7-pwa.ashymushroom-197026ed.eastus2.azurecontainerapps.io` |
+| **Práctica 8 — Microservicios** (`Practica8/`, Opción B: 5 MS + Gateway) | `https://d17r5fu7ew98ti.cloudfront.net` | `https://lmu-paddock.web.app` | `https://ambitious-meadow-07c57360f.3.azurestaticapps.net` |
 
 ---
 
-## 1. Amazon Web Services (AWS Free Tier + Always Free) — COMPLETADO
-- **Estado:** Verificado y funcionando en producción
-- **Dominio HTTPS (CloudFront Always Free):** `https://d17r5fu7ew98ti.cloudfront.net`
-- **Healthcheck Distribuido:** `https://d17r5fu7ew98ti.cloudfront.net/health`
+## 1. Amazon Web Services (AWS Free Tier + Always Free) — 3/3 COMPLETADO
+- **Estado:** Verificado y funcionando en producción (3 versiones sobre 1 única instancia EC2 `ec2-3-141-190-168.us-east-2.compute.amazonaws.com`)
+- **Dominio HTTPS P8 (Microservicios — CloudFront + S3 OAC + EC2 `:8080`):** `https://d17r5fu7ew98ti.cloudfront.net`
+- **Dominio HTTPS P6 (Servicios Web — CloudFront + EC2 `:8081`):** `https://djrn34l6x5ha4.cloudfront.net` (`lmu-aws-p6`, `--memory=320m`, `ghcr.io/dany-mg/lmu-p6-servicios-web:latest`)
+- **Dominio HTTPS P7 (PWA — CloudFront + EC2 `:8082`):** `https://d1cmfvv8l19r8.cloudfront.net` (`lmu-aws-p7`, `--memory=180m`, `ghcr.io/dany-mg/lmu-p7-pwa:latest`)
+- **Healthcheck Distribuido P8:** `https://d17r5fu7ew98ti.cloudfront.net/health`
 - **Frontend Estático PWA:** Amazon S3 (`lmu-paddock-bucket`, región `us-east-2` / Ohio) con acceso privado OAC desde CloudFront (`public, same-origin`)
 - **Backend y Microservicios:** Instancia EC2 Free Tier (Ubuntu 24.04 LTS, `us-east-2`) ejecutando `deploy/aws/docker-compose.aws.yml`:
   - `lmu-aws-gateway` (`gateway_main:app`, puerto `8080`)
@@ -29,7 +39,9 @@ Este archivo documenta las URLs públicas, configuraciones verificadas, incident
 
 ## 2. Google Cloud Platform (GCP Always Free) — COMPLETADO
 - **Estado:** Verificado y funcionando en producción
-- **Dominio HTTPS (Firebase Hosting Spark):** `https://lmu-paddock.web.app`
+- **Dominio HTTPS (Firebase Hosting Spark):** `https://lmu-paddock.web.app` — **Versión P8 (Microservicios)**
+- **URL Pública P6 (Servicios Web — Cloud Run `us-central1`, `min=0`):** `https://lmu-p6-servicios-web-431365095799.us-central1.run.app`
+- **URL Pública P7 (PWA — Cloud Run `us-central1`, `min=0`):** `https://lmu-p7-pwa-431365095799.us-central1.run.app`
 - **Firebase Console:** `https://console.firebase.google.com/project/lmu-paddock/overview`
 - **Proyecto GCP:** `lmu-paddock` (Región Cloud Run: `us-central1`)
 - **Gateway URL (Cloud Run):** `https://lmu-paddock-gateway-vokb7jabba-uc.a.run.app`
@@ -51,7 +63,9 @@ Este archivo documenta las URLs públicas, configuraciones verificadas, incident
 ## 3. Microsoft Azure — Cuenta Institucional IPN (`Azure for Students`) — COMPLETADO
 - **Estado:** Verificado y funcionando en producción
 - **Cuenta / Directorio:** Cuenta institucional IPN (`dmanriqueg2000@alumno.ipn.mx`), directorio `Instituto Politecnico Nacional (correo.ipn.mx)`, suscripción `Azure subscription 1` (`Azure for Students`, `$100 USD` anuales sin tarjeta)
-- **Dominio HTTPS Frontend (Azure Static Web Apps — SKU `Free`):** `https://ambitious-meadow-07c57360f.3.azurestaticapps.net` (`swa-lmu-paddock`, región `eastus2`)
+- **Dominio HTTPS Frontend (Azure Static Web Apps — SKU `Free`):** `https://ambitious-meadow-07c57360f.3.azurestaticapps.net` (`swa-lmu-paddock`, región `eastus2`) — **Versión P8 (Microservicios)**
+- **URL Pública P6 (Servicios Web — Azure Container Apps `min=0`):** `https://lmu-p6-servicios-web.ashymushroom-197026ed.eastus2.azurecontainerapps.io` (`ghcr.io/dany-mg/lmu-p6-servicios-web:latest`)
+- **URL Pública P7 (PWA — Azure Container Apps `min=0`):** `https://lmu-p7-pwa.ashymushroom-197026ed.eastus2.azurecontainerapps.io` (`ghcr.io/dany-mg/lmu-p7-pwa:latest`)
 - **Gateway URL (Azure Container Apps — Ingress External):** `https://lmu-paddock-gateway.ashymushroom-197026ed.eastus2.azurecontainerapps.io`
 - **Healthcheck Distribuido:** `https://lmu-paddock-gateway.ashymushroom-197026ed.eastus2.azurecontainerapps.io/health`
 - **Resource Group / Environment:** `rg-lmu-paddock` / `env-lmu-paddock` (`eastus2`, Log Analytics `workspace-rglmupaddockV6wI`)
