@@ -48,8 +48,28 @@ Este archivo documenta las URLs públicas, configuraciones verificadas, incident
 
 ---
 
-## 3. Microsoft Azure — Cuenta Institucional IPN (`Azure for Students`) — PENDIENTE
-- **Estado:** Pendiente de activación de proveedores y despliegue
-- **Dominio HTTPS (Azure Static Web Apps Free):** *(pendiente)*
-- **Gateway URL (Azure Container Apps Consumption):** *(pendiente)*
-- **Región Permitida (`Allowed Locations`):** *(pendiente)*
+## 3. Microsoft Azure — Cuenta Institucional IPN (`Azure for Students`) — COMPLETADO
+- **Estado:** Verificado y funcionando en producción
+- **Cuenta / Directorio:** Cuenta institucional IPN (`dmanriqueg2000@alumno.ipn.mx`), directorio `Instituto Politecnico Nacional (correo.ipn.mx)`, suscripción `Azure subscription 1` (`Azure for Students`, `$100 USD` anuales sin tarjeta)
+- **Dominio HTTPS Frontend (Azure Static Web Apps — SKU `Free`):** `https://ambitious-meadow-07c57360f.3.azurestaticapps.net` (`swa-lmu-paddock`, región `eastus2`)
+- **Gateway URL (Azure Container Apps — Ingress External):** `https://lmu-paddock-gateway.ashymushroom-197026ed.eastus2.azurecontainerapps.io`
+- **Healthcheck Distribuido:** `https://lmu-paddock-gateway.ashymushroom-197026ed.eastus2.azurecontainerapps.io/health`
+- **Resource Group / Environment:** `rg-lmu-paddock` / `env-lmu-paddock` (`eastus2`, Log Analytics `workspace-rglmupaddockV6wI`)
+- **Microservicios Azure Container Apps (`eastus2`, `--ingress internal`, `--min-replicas 0`, `--max-replicas 1`):**
+  - `ms-track-map` (`0.25 vCPU / 0.5Gi`): `https://ms-track-map.internal.ashymushroom-197026ed.eastus2.azurecontainerapps.io`
+  - `ms-car-setup` (`0.25 vCPU / 0.5Gi`): `https://ms-car-setup.internal.ashymushroom-197026ed.eastus2.azurecontainerapps.io`
+  - `ms-session-catalog` (`0.5 vCPU / 1.0Gi`): `https://ms-session-catalog.internal.ashymushroom-197026ed.eastus2.azurecontainerapps.io`
+  - `ms-telemetry-pack` (`0.5 vCPU / 1.0Gi`): `https://ms-telemetry-pack.internal.ashymushroom-197026ed.eastus2.azurecontainerapps.io`
+  - `ms-room-sync` (`0.25 vCPU / 0.5Gi`): `https://ms-room-sync.internal.ashymushroom-197026ed.eastus2.azurecontainerapps.io`
+- **Registro de Imagen ($0 USD):** GitHub Container Registry `ghcr.io/dany-mg/lmu-paddock-backend:latest` (compilada vía GitHub Actions `.github/workflows/publish-backend-ghcr.yml`, visibilidad `Public`, evitando ACR de ~$5 USD/mes)
+- **Estado Distribuido Externo:** Upstash Redis Free Tier (`us-east-1`, TLS `rediss://`)
+- **Control de Costos:** Presupuesto de alerta en *Cost Management* (`$10 USD` sobre crédito anual de `$100 USD`), Cloud Shell en modo *"No storage account required"* y `--min-replicas 0` en los 6 contenedores (Consumption Always Free: `180,000 vCPU-s/mes` y `360,000 GiB-s/mes`).
+
+### Incidentes y Soluciones Aplicadas en Microsoft Azure (IPN)
+1. **16 Proveedores de Recursos inicialmente bloqueados (`NotRegistered`):** En la suscripción estudiantil IPN los proveedores (`Microsoft.App`, `Microsoft.Web`, `Microsoft.OperationalInsights`, `Microsoft.Storage`, `Microsoft.DocumentDB`, `Microsoft.ContainerRegistry`, `Microsoft.Compute`, `Microsoft.Network`, etc.) venían inactivos por defecto. *Solución:* Ejecución de `deploy/azure/enable_student_providers.sh`, registrando todos los proveedores e instalando la extensión `containerapp` de Azure CLI.
+2. **Error `Permission denied` al ejecutar `./deploy/azure/enable_student_providers.sh` en Cloud Shell:** Al seleccionar *"No storage account required"* para evitar cobros de Storage, el volumen efímero restringió ejecución directa con `./`. *Solución:* Invocar los scripts explícitamente mediante `bash deploy/azure/...`.
+3. **Verificación de directorio IPN y políticas regionales (`[]`):** La suscripción estudiantil operaba dentro del mismo directorio `Instituto Politecnico Nacional (correo.ipn.mx)` (confirmado por el indicador `Upgrade`) y `az policy assignment list --disable-scope-strict-match` devolvió `[]`, permitiendo el despliegue directo en `eastus2`.
+4. **Publicación gratuita en GHCR sin crear PAT manual:** Para evitar Azure Container Registry (~`$5/mes`) y errores de scopes en tokens manuales, se creó `.github/workflows/publish-backend-ghcr.yml` (usando `secrets.GITHUB_TOKEN` y normalizando a minúsculas `dany-mg`) y se cambió la visibilidad del paquete a `Public`.
+5. **Error `unrecognized arguments: --host 0.0.0.0 --port 8080` en `az containerapp create`:** Azure CLI interpretó `--host` y `--port` como flags propios al pasarlos como tokens separados en `--args`. *Solución:* Actualizar `deploy/azure/deploy_azure_microservices.sh` (commit `cae18eb`) pasando `--command '["uvicorn"]'` y `--args '["<modulo>","--host","0.0.0.0","--port","8080"]'` como arreglos JSON.
+6. **Conflicto de `git pull` en Cloud Shell tras `chmod +x`:** Los permisos locales modificados impidieron aplicar `cae18eb`. *Solución:* `git reset --hard origin/main` antes de re-ejecutar `bash deploy/azure/deploy_azure_microservices.sh`.
+7. **Despliegue directo del Frontend en Static Web Apps (`Free`) con `PUBLIC_BACKEND_URL`:** Para evitar que el workflow autogenerado de Azure compilara sin la variable del Gateway, se creó `swa-lmu-paddock` vía `az staticwebapp create --sku Free`, se compiló Astro apuntando a `https://lmu-paddock-gateway.ashymushroom-197026ed.eastus2.azurecontainerapps.io` y se publicó con `@azure/static-web-apps-cli` obteniendo `https://ambitious-meadow-07c57360f.3.azurestaticapps.net`.
