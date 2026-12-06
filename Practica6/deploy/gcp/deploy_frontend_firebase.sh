@@ -21,10 +21,22 @@ if [ -z "$PROJECT_ID" ]; then
     exit 1
 fi
 
+if command -v pnpm >/dev/null 2>&1; then
+    PNPM_BIN=(pnpm)
+else
+    PNPM_BIN=(npx --yes pnpm)
+fi
+
+if command -v firebase >/dev/null 2>&1; then
+    FIREBASE_BIN=(firebase)
+else
+    FIREBASE_BIN=(npx --yes firebase-tools)
+fi
+
 echo "=== [1/2] Compilando PWA Astro con PUBLIC_BACKEND_URL=$PUBLIC_BACKEND_URL ==="
-pnpm --dir "$FRONTEND_DIR" install --frozen-lockfile
-pnpm --dir "$FRONTEND_DIR" run build
+"${PNPM_BIN[@]}" --dir "$FRONTEND_DIR" install --frozen-lockfile
+"${PNPM_BIN[@]}" --dir "$FRONTEND_DIR" run build
 
 echo "=== [2/2] Desplegando en Firebase Hosting (proyecto: $PROJECT_ID) ==="
 cd "$SCRIPT_DIR"
-firebase deploy --only hosting --project "$PROJECT_ID"
+"${FIREBASE_BIN[@]}" deploy --only hosting --project "$PROJECT_ID"

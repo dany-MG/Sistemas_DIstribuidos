@@ -91,7 +91,7 @@ deploy_ms() {
     local module_path="$2"
     local mem="$3"
 
-    echo "  -> Desplegando microservicio independiente $svc_name ($mem, min=0, max=1)..."
+    echo "  -> Desplegando microservicio independiente $svc_name ($mem, min=0, max=1)..." >&2
     gcloud run deploy "$svc_name" \
         --project="$PROJECT_ID" \
         --region="$REGION" \
@@ -112,7 +112,7 @@ deploy_ms() {
     gcloud run services describe "$svc_name" \
         --project="$PROJECT_ID" \
         --region="$REGION" \
-        --format="value(status.url)"
+        --format="value(status.url)" | tail -n 1 | tr -d '\r'
 }
 
 echo "=== [4/5] Desplegando los 5 Microservicios Atómicos en Cloud Run ($REGION) ==="

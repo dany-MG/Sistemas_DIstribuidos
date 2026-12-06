@@ -65,7 +65,7 @@ deploy_aca_ms() {
         env_args+=("REDIS_URL=${REDIS_URL}")
     fi
 
-    echo "  -> Desplegando $app_name ($cpu vCPU, $mem RAM, min=0, max=1, ingress=internal)..."
+    echo "  -> Desplegando $app_name ($cpu vCPU, $mem RAM, min=0, max=1, ingress=internal)..." >&2
     az containerapp create \
         --name "$app_name" \
         --resource-group "$RESOURCE_GROUP" \
@@ -86,7 +86,7 @@ deploy_aca_ms() {
         --name "$app_name" \
         --resource-group "$RESOURCE_GROUP" \
         --query "properties.configuration.ingress.fqdn" \
-        -o tsv
+        -o tsv | tail -n 1 | tr -d '\r'
 }
 
 echo "=== [4/5] Desplegando los 5 Microservicios Atómicos (Min Replicas = 0 para \$0 USD) ==="
